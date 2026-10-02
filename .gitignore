@@ -1,0 +1,10 @@
+bin/
+obj/
+artifacts/
+*.user
+*.sparkprofile
+*.sparkheap
+*.sparkhealth
+*.nettrace
+*.etl
+*.gcdump

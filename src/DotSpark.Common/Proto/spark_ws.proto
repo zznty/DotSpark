@@ -1,0 +1,74 @@
+// Wire-compatible re-declaration of the spark viewer socket messages. The viewer (spark-viewer
+// src/viewer/common/ws) is the client: it verifies server packets with RSASSA-PKCS1-v1_5/SHA-256 over
+// the channel public key, base64-encodes RawPacket as a text frame, and speaks version 1.
+syntax = "proto3";
+
+package dotspark;
+
+import "spark.proto";
+
+option csharp_namespace = "DotSpark.Spark.Proto";
+
+message RawPacket {
+  int32 version = 1;
+  bytes public_key = 2;
+  bytes signature = 3;
+  bytes message = 4;
+}
+
+message PacketWrapper {
+  oneof packet {
+    // server -> client
+    ServerPong server_pong = 1;
+    ServerConnectResponse server_connect_response = 2;
+    ServerUpdateSamplerData server_update_sampler = 3;
+    ServerUpdateStatistics server_update_statistics = 4;
+
+    // client -> server
+    ClientPing client_ping = 10;
+    ClientConnect client_connect = 11;
+  }
+}
+
+message ServerPong {
+  bool ok = 1;
+  int32 data = 2;
+}
+
+message ServerConnectResponse {
+  string client_id = 1;
+  State state = 2;
+  Settings settings = 3;
+  string last_payload_id = 4;
+
+  enum State {
+    ACCEPTED = 0;
+    UNTRUSTED = 1;
+    REJECTED = 2;
+  }
+
+  message Settings {
+    int32 statistics_interval = 1;
+    int32 sampler_interval = 2;
+  }
+}
+
+message ServerUpdateSamplerData {
+  string payload_id = 1;
+}
+
+message ServerUpdateStatistics {
+  PlatformStatistics platform = 1;
+  SystemStatistics system = 2;
+  Metrics metrics = 3;
+}
+
+message ClientConnect {
+  string client_id = 1;
+  string description = 2;
+}
+
+message ClientPing {
+  bool ok = 1;
+  int32 data = 2;
+}

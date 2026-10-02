@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>DotSpark.Bench</AssemblyName>
+    <RootNamespace>DotSpark.Bench</RootNamespace>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../DotSpark.Common/DotSpark.Common.csproj" />
+    <ProjectReference Include="../DotSpark.Profiler.Abstractions/DotSpark.Profiler.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>

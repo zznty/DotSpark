@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <PackageType>CringePlugin</PackageType>
+    <AssemblyName>DotSpark.Se</AssemblyName>
+    <RootNamespace>DotSpark.Se</RootNamespace>
+    <PackageId>DotSpark.Se</PackageId>
+    <Title>DotSpark profiler for Space Engineers</Title>
+    <Description>spark-compatible profiler plugin for the Space Engineers launcher: collects CPU samples, CLR events, runtime counters and heap data and writes .sparkprofile/.sparkhealth/.sparkheap artifacts plus the live viewer channel.</Description>
+    <Version>0.1.0-preview.1</Version>
+    <Authors>zznty</Authors>
+    <IsPackable>true</IsPackable>
+    <NoWarn>$(NoWarn);NU1701</NoWarn>
+    <!-- the CringePlugins closure carries net472 reference assemblies; the loader never uses them here -->
+    <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3246</MSBuildWarningsAsMessages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CringePlugins" ExcludeAssets="runtime; native" />
+    <PackageReference Include="CringePlugins.MSBuild" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../DotSpark.Common/DotSpark.Common.csproj" />
+  </ItemGroup>
+
+</Project>

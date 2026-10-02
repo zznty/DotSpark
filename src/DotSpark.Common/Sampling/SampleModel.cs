@@ -1,0 +1,312 @@
+namespace DotSpark.Sampling;
+
+public enum FrameCategory
+{
+    Other = 0,
+    Kernel = 1,
+    Native = 2,
+    Managed = 3,
+    Gc = 4,
+    Jit = 5,
+    Clr = 6
+}
+
+public readonly record struct Frame(
+    string Module,
+    string ClassName,
+    string MethodName,
+    string? MethodDesc,
+    int LineNumber,
+    FrameCategory Category)
+{
+    public string Source => Module.Length != 0
+        ? Module
+        : Category switch
+        {
+            FrameCategory.Kernel => "kernel",
+            FrameCategory.Native => "native",
+            FrameCategory.Gc => "gc",
+            FrameCategory.Jit => "jit",
+            FrameCategory.Clr => "clr",
+            _ => "unknown"
+        };
+}
+
+public sealed class SampleNode
+{
+    public readonly Frame Frame;
+    public Dictionary<Frame, SampleNode>? Children;
+    public long[] Times;
+
+    public SampleNode(Frame frame, int windows)
+    {
+        Frame = frame;
+        Times = new long[windows];
+    }
+}
+
+public sealed class ThreadSamples
+{
+    public readonly Dictionary<Frame, SampleNode> Roots = [];
+    public long[] Times;
+    public string Label = string.Empty;
+
+    public ThreadSamples(int windows) => Times = new long[windows];
+}
+
+public sealed class WindowStatisticsSnapshot
+{
+    public int Ticks;
+    public double CpuProcess;
+    public double CpuSystem;
+    public double Tps;
+    public double MsptMedian;
+    public double MsptMax;
+    public int Players;
+    public int Entities;
+    public int TileEntities;
+    public int Chunks;
+    public long StartUnixMs;
+    public long EndUnixMs;
+    public int DurationMs = SampleModel.WindowSizeMs;
+    public List<double> TickDurations = [];
+
+    /// <summary>Observed tick span inside the window (wall clock), used for derived rates.</summary>
+    public long ObservedStartUnixMs;
+
+    public long ObservedEndUnixMs;
+}
+
+/// <summary>
+/// Accumulates stack samples into the spark node model.
+///
+/// Windows are 60s buckets; a window id is <c>(unixMs + jitter) / 60000</c>, matching what the viewer
+/// expects for <c>time_windows</c> / <c>time_window_statistics</c>. Node <c>times</c> arrays are dense
+/// and indexed by <c>windowId - BaseWindow</c>; <see cref="Prune"/> shifts every array once per
+/// eviction so the base stays the oldest retained window.
+///
+/// Sample stacks are passed leaf-first (innermost frame first), which is what the CLR hands out; the
+/// tree is built root-first so the viewer's root node is the outermost frame.
+/// </summary>
+public sealed class SampleModel
+{
+    public const int WindowSizeMs = 60_000;
+    public const int HistoryWindows = 60;
+
+    private readonly object _lock = new();
+    private readonly List<int> _windowIds = new(128);
+    private int _baseWindow = -1;
+    private int _capacity;
+
+    public SampleModel(int windowJitterMs) => WindowJitterMs = windowJitterMs;
+
+    public int WindowJitterMs { get; }
+
+    public long StartUnixMs { get; private set; }
+
+    public long EndUnixMs { get; private set; }
+
+    public long TotalMicros { get; private set; }
+
+    public long SampleCount { get; private set; }
+
+    public Dictionary<string, ThreadSamples> Threads { get; } = [];
+
+    public Dictionary<int, WindowStatisticsSnapshot> WindowStatistics { get; } = [];
+
+    public int WindowOf(long unixMs) => (int)((unixMs + WindowJitterMs) / WindowSizeMs);
+
+    public void SetBounds(long startUnixMs, long endUnixMs)
+    {
+        lock (_lock)
+        {
+            StartUnixMs = startUnixMs;
+            EndUnixMs = endUnixMs;
+        }
+    }
+
+    public void AddSample(string threadGroup, ReadOnlySpan<Frame> stack, long unixMs, long micros)
+    {
+        if (stack.Length == 0)
+        {
+            return;
+        }
+
+        var window = WindowOf(unixMs);
+        lock (_lock)
+        {
+            var index = EnsureWindow(window);
+            TotalMicros += micros;
+            SampleCount++;
+
+            if (!Threads.TryGetValue(threadGroup, out var thread))
+            {
+                thread = new ThreadSamples(_capacity)
+                {
+                    Label = ThreadGrouper.Label(threadGroup, 1)
+                };
+                Threads[threadGroup] = thread;
+            }
+
+            Grow(ref thread.Times);
+            thread.Times[index] += micros;
+
+            var level = thread.Roots;
+            for (var i = stack.Length - 1; i >= 0; i--)
+            {
+                var frame = stack[i];
+                if (!level.TryGetValue(frame, out var node))
+                {
+                    node = new SampleNode(frame, _capacity);
+                    level[frame] = node;
+                }
+
+                Grow(ref node.Times);
+                node.Times[index] += micros;
+                level = node.Children ??= [];
+            }
+        }
+    }
+
+    /// <summary>Adds a sample that is already attributed to a specific node path (used by tests/tools).</summary>
+    public void AddFlatSample(string threadGroup, in Frame frame, long unixMs, long micros)
+    {
+        Span<Frame> single = [frame];
+        AddSample(threadGroup, single, unixMs, micros);
+    }
+
+    public int[] SnapshotWindows(out int baseWindow)
+    {
+        lock (_lock)
+        {
+            baseWindow = _baseWindow;
+            return [.. _windowIds];
+        }
+    }
+
+    public WindowStatisticsSnapshot GetOrAddWindowStatistics(int window)
+    {
+        lock (_lock)
+        {
+            if (!WindowStatistics.TryGetValue(window, out var stats))
+            {
+                stats = new WindowStatisticsSnapshot
+                {
+                    StartUnixMs = (long)window * WindowSizeMs - WindowJitterMs,
+                    EndUnixMs = (long)(window + 1) * WindowSizeMs - WindowJitterMs
+                };
+                WindowStatistics[window] = stats;
+            }
+
+            return stats;
+        }
+    }
+
+    public void Prune(int newestWindow)
+    {
+        lock (_lock)
+        {
+            if (_baseWindow < 0)
+            {
+                return;
+            }
+
+            var cutoff = newestWindow - HistoryWindows;
+            var shift = cutoff - _baseWindow;
+            if (shift <= 0)
+            {
+                return;
+            }
+
+            if (shift >= _capacity)
+            {
+                Threads.Clear();
+                WindowStatistics.Clear();
+                _windowIds.Clear();
+                _baseWindow = newestWindow;
+                _capacity = 0;
+                return;
+            }
+
+            foreach (var thread in Threads.Values)
+            {
+                Shift(ref thread.Times, shift);
+                foreach (var root in thread.Roots.Values)
+                {
+                    ShiftNode(root, shift);
+                }
+            }
+
+            _windowIds.RemoveRange(0, shift);
+            foreach (var key in WindowStatistics.Keys.Where(k => k < cutoff).ToArray())
+            {
+                WindowStatistics.Remove(key);
+            }
+
+            _baseWindow = cutoff;
+            _capacity -= shift;
+        }
+    }
+
+    private static void ShiftNode(SampleNode node, int shift)
+    {
+        Shift(ref node.Times, shift);
+        if (node.Children is null)
+        {
+            return;
+        }
+
+        foreach (var child in node.Children.Values)
+        {
+            ShiftNode(child, shift);
+        }
+    }
+
+    private static void Shift(ref long[] array, int shift)
+    {
+        var length = array.Length - shift;
+        if (length > 0)
+        {
+            Array.Copy(array, shift, array, 0, length);
+        }
+
+        Array.Clear(array, Math.Max(0, length), array.Length - Math.Max(0, length));
+    }
+
+    private int EnsureWindow(int window)
+    {
+        if (_baseWindow < 0)
+        {
+            _baseWindow = window;
+        }
+
+        var index = window - _baseWindow;
+        if (index >= _capacity)
+        {
+            var previous = _capacity;
+            _capacity = index + 1;
+            if (index == previous)
+            {
+                _windowIds.Add(window);
+            }
+            else
+            {
+                // out-of-order window (clock skew): register every id in between
+                for (var w = previous; w <= index; w++)
+                {
+                    _windowIds.Add(_baseWindow + w);
+                }
+            }
+        }
+
+        return index;
+    }
+
+    private void Grow(ref long[] array)
+    {
+        if (array.Length < _capacity)
+        {
+            Array.Resize(ref array, Math.Max(_capacity, array.Length * 2));
+        }
+    }
+}

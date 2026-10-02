@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>dotspark</AssemblyName>
+    <RootNamespace>DotSpark.Cli</RootNamespace>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../DotSpark.Common/DotSpark.Common.csproj" />
+  </ItemGroup>
+
+</Project>

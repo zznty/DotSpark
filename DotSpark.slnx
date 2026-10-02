@@ -1,0 +1,33 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DotSpark.Common/DotSpark.Common.csproj" />
+    <Project Path="src/DotSpark.Profiler.Abstractions/DotSpark.Profiler.Abstractions.csproj" />
+    <Project Path="src/DotSpark.Profiler/DotSpark.Profiler.csproj" />
+    <Project Path="src/DotSpark.Ipc/DotSpark.Ipc.csproj" />
+    <Project Path="src/DotSpark.Cli/DotSpark.Cli.csproj" />
+    <Project Path="src/DotSpark.Bench/DotSpark.Bench.csproj" />
+    <Project Path="src/DotSpark.Se/DotSpark.Se.csproj" />
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/DotSpark.Tests/DotSpark.Tests.csproj" />
+  </Folder>
+  <Folder Name="/design/">
+    <File Path="design/00-overview.md" />
+    <File Path="design/01-collection.md" />
+    <File Path="design/02-profiler-sidecar.md" />
+    <File Path="design/03-ipc-attach-executor.md" />
+    <File Path="design/04-symbolication.md" />
+    <File Path="design/05-spark-format-fidelity.md" />
+    <File Path="design/06-live-viewer-protocol.md" />
+    <File Path="design/07-heap-and-health.md" />
+    <File Path="design/08-benchmark-harness.md" />
+    <File Path="design/09-se-integration.md" />
+    <File Path="design/11-verification.md" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="AGENTS.md" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+  </Folder>
+</Solution>
