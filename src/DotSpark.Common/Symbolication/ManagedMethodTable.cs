@@ -1,7 +1,6 @@
 namespace DotSpark.Symbolication;
 
-/// <summary>Ranges of JIT-compiled managed methods, fed from EventPipe/rundown or the profiler
-/// sidecar. Writers publish a new sorted array; readers never lock.</summary>
+/// <summary>Ranges of JIT-compiled managed methods from EventPipe/rundown or the sidecar. Writers publish a new sorted array; readers never lock.</summary>
 public sealed class ManagedMethodTable : ISymbolResolver
 {
     private Entry[] _entries = [];

@@ -9,6 +9,7 @@ public sealed class CollectionContext : IDisposable
     public CollectionContext(DotSparkOptions options, SampleModel model, SymbolResolverChain resolvers, ManagedMethodTable? methods = null)
     {
         Options = options;
+        Timeline = new TickTimelineModel(options.TimelineTicks, options.TimelineToleranceMs);
         ManagedMethods = methods ?? new ManagedMethodTable();
         Model = model;
         Resolvers = resolvers;
@@ -34,6 +35,9 @@ public sealed class CollectionContext : IDisposable
     public ThreadNameMap ThreadNames { get; }
 
     public MetricSeriesStore Series { get; } = new();
+
+    /// <summary>Tick timeline: instrumented phases plus the process-wide bands (GC pause / EE suspension).</summary>
+    public TickTimelineModel Timeline { get; }
 
     public long SampleCount;
 

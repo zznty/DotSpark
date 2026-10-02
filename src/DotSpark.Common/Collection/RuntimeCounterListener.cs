@@ -2,12 +2,8 @@ using System.Diagnostics.Tracing;
 
 namespace DotSpark.Collection;
 
-/// <summary>
-/// In-process <c>System.Runtime</c> counter listener. <c>RuntimeEventSource</c> is a real managed
-/// EventSource (GUID 49592C0F-5A05-516D-AA4B-A64E02026C89), so no EventPipe session is needed when we
-/// are hosted inside the profiled process; the counter values feed the environment and the metric
-/// series used by the health/sampler exports.
-/// </summary>
+/// <summary>In-process <c>System.Runtime</c> counter listener. <c>RuntimeEventSource</c> is a managed EventSource
+/// (GUID 49592C0F-5A05-516D-AA4B-A64E02026C89), so no EventPipe session is needed inside the profiled process.</summary>
 public sealed class RuntimeCounterListener : EventListener
 {
     private readonly CollectionContext _context;

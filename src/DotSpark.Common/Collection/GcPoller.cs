@@ -1,10 +1,7 @@
 namespace DotSpark.Collection;
 
-/// <summary>
-/// Polls <see cref="GC.GetGCMemoryInfo"/> for heap shape and per-collection pause data that the
-/// runtime's counters do not expose. Cheap enough to run continuously; used as the GC-record source
-/// when the CLR event provider is unavailable (for example on NativeAOT targets).
-/// </summary>
+/// <summary>Polls <see cref="GC.GetGCMemoryInfo"/> for heap shape and per-collection pause data the runtime's
+/// counters do not expose; the GC-record source when the CLR event provider is unavailable (NativeAOT).</summary>
 public sealed class GcPoller : IDisposable
 {
     private readonly CollectionContext _context;

@@ -66,7 +66,7 @@ public sealed class SymbolicationElfTests
             return;
         }
 
-        // empty module map: the query itself carries the module identity
+        // empty module map: the query carries the module identity
         var resolver = new ElfSymbolResolver(NativeModuleMap.FromProcMaps(int.MaxValue));
 
         Assert.IsTrue(
@@ -138,8 +138,7 @@ public sealed class SymbolicationElfTests
         File.WriteAllBytes(path, BuildExecutableElf());
         var resolver = new ElfSymbolResolver(NativeModuleMap.FromProcMaps(int.MaxValue));
 
-        // 0x400000 is the first PT_LOAD (R), 0x401000 the executable PT_LOAD: anchoring Base to the
-        // lowest non-writable load gives back the linked vaddr unchanged for ET_EXEC.
+        // 0x400000 is the first (R) PT_LOAD, 0x401000 the executable one: anchoring Base to the lowest non-writable load gives the linked vaddr for ET_EXEC
         Assert.AreEqual("alpha", ResolveName(resolver, path, 0x401000));
         Assert.AreEqual("alpha", ResolveName(resolver, path, 0x4010FF));
         Assert.AreEqual("beta", ResolveName(resolver, path, 0x401100));
@@ -180,8 +179,6 @@ public sealed class SymbolicationElfTests
         return result.MethodName;
     }
 
-    /// <summary>ELF64 ET_EXEC with an R load at 0x400000 and an RX load at 0x401000, plus one
-    /// SHT_SYMTAB and its string table.</summary>
     private static byte[] BuildExecutableElf()
     {
         const int ehSize = 64;

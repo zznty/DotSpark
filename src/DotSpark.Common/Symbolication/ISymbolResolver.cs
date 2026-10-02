@@ -9,8 +9,7 @@ public enum SymbolKind
     Kernel = 4
 }
 
-/// <summary>A stack address to name: the runtime does not always hand us symbols, so every
-/// resolver only needs whatever it can get (ip, optional module base/path, pid).</summary>
+/// <summary>A stack address to name: ip plus whatever the resolver can get (optional module base/path, pid).</summary>
 public readonly record struct SymbolQuery(nuint Ip, ulong ModuleBase, string? ModulePath, int Pid);
 
 public readonly record struct SymbolResult(

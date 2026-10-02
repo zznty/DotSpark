@@ -4,11 +4,9 @@ using DotSpark.Game;
 
 namespace DotSpark.Se;
 
-/// <summary>
-/// <see cref="IGameAdapter"/> for Space Engineers. Members that require a game hook or game data throw
-/// <see cref="NotImplementedException"/> naming the hook (see <see cref="SeProfilerTargets"/>); the rest
-/// are host facts readable from the launcher process without touching the game.
-/// </summary>
+/// <summary><see cref="IGameAdapter"/> for Space Engineers. Members that require a game hook or game data
+/// throw <see cref="NotImplementedException"/> naming the hook (see <see cref="SeProfilerTargets"/>) — that is
+/// deliberate; the rest are host facts readable from the launcher process without touching the game.</summary>
 public sealed class SeGameAdapter : IGameAdapter
 {
     private const string GameAssemblyName = "Sandbox.Game";

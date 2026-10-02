@@ -12,10 +12,8 @@ public readonly record struct TickRecord(long Tick, double DurationMs, long EndU
 
 public readonly record struct WorldInfo(int Players, int Entities, int TileEntities, int Chunks);
 
-/// <summary>
-/// Host-side contract: the only place game-specific knowledge enters DotSpark. Everything the
-/// collector cannot know by itself (ticks, world counts, sources, server config) is asked here.
-/// </summary>
+/// <summary>Host-side contract: the only place game-specific knowledge enters DotSpark. Everything the collector
+/// cannot know by itself (ticks, world counts, sources, server config) is asked here.</summary>
 public interface IGameAdapter : IDisposable
 {
     string Name { get; }
@@ -24,12 +22,17 @@ public interface IGameAdapter : IDisposable
 
     PlatformType PlatformType { get; }
 
-    /// <summary>Plugin/mod/assembly attribution shown in the viewer's metadata panel.</summary>
     IReadOnlyList<SourceEntry> KnownSources { get; }
 
     long CurrentTick { get; }
 
     double LastTickDurationMs { get; }
+
+    /// <summary>The game's target tick rate; the viewer's TPS widget colours against it and falls back to its own thresholds for 0.</summary>
+    double GameTargetTps => 0;
+
+    /// <summary>The game's maximum ideal milliseconds per tick, or 0 when unknown.</summary>
+    double GameMaxIdealMspt => 0;
 
     event Action<TickRecord>? TickCompleted;
 
@@ -40,11 +43,13 @@ public interface IGameAdapter : IDisposable
     IReadOnlyDictionary<string, string> ServerConfigurations { get; }
 
     IReadOnlyDictionary<string, string> ExtraMetadata { get; }
+
+    /// <summary>Optional per-tick phase measurement (tick timeline). Null when the host cannot measure phases.</summary>
+    IPhaseTimelineSource? PhaseTimeline => null;
 }
 
 public readonly record struct SourceEntry(string Name, string? Version, string? Author, string? Description, bool Builtin);
 
-/// <summary>Adapter for hosts that have no game semantics (plain .NET apps, tests).</summary>
 public sealed class NullGameAdapter : IGameAdapter
 {
     public static readonly NullGameAdapter Instance = new();

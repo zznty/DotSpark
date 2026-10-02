@@ -2,11 +2,8 @@ using System.Globalization;
 
 namespace DotSpark.Collection;
 
-/// <summary>
-/// Maps native thread ids to names. .NET's ThreadCreated event carries no name, and the sample
-/// profiler identifies threads by native tid, so on Linux the names come from
-/// /proc/{pid}/task/{tid}/comm (the same source ultra uses); elsewhere names degrade to "Thread {tid}".
-/// </summary>
+/// <summary>Maps native thread ids to names: .NET's ThreadCreated event carries no name and the sample profiler
+/// identifies threads by native tid, so on Linux names come from <c>/proc/{pid}/task/{tid}/comm</c>.</summary>
 public sealed class ThreadNameMap : IDisposable
 {
     private readonly int _pid;

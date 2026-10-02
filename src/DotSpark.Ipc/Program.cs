@@ -2,16 +2,13 @@ namespace DotSpark.Ipc;
 
 internal static class Program
 {
-    /// <summary>Nothing to report, everything requested was produced.</summary>
+    // exit codes: 0 ok, 2 usage, 3 no samples (profile ran, idle target), 4 attach/analysis failed
     internal const int ExitOk = 0;
 
-    /// <summary>Bad command line.</summary>
     internal const int ExitUsage = 2;
 
-    /// <summary>The capture ran but the sample profiler produced no samples (idle target).</summary>
     internal const int ExitNoSamples = 3;
 
-    /// <summary>Could not attach to or read the target at all (permission, missing runtime, unreadable file).</summary>
     internal const int ExitAttachFailed = 4;
 
     private static async Task<int> Main(string[] args)

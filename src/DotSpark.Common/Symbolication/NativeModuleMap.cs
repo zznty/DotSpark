@@ -2,13 +2,10 @@ using System.Globalization;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>One file-backed module's mapped extent. <paramref name="Base"/> is the lowest mapped
-/// address of the module (the load-bias anchor), <paramref name="End"/> the end of its highest kept
-/// mapping.</summary>
+/// <summary>A file-backed module's mapped extent; <paramref name="Base"/> is the lowest mapped address (the load-bias anchor).</summary>
 public readonly record struct ModuleRange(ulong Base, ulong End, string Path);
 
-/// <summary>Snapshot of a process' file-backed module mappings from <c>/proc/{pid}/maps</c>. Readers
-/// are lock-free; <see cref="Refresh"/> publishes a new merged array.</summary>
+/// <summary>File-backed module mappings from <c>/proc/{pid}/maps</c>; lock-free readers, <see cref="Refresh"/> publishes a new merged array.</summary>
 public sealed class NativeModuleMap
 {
     private readonly int _pid;
@@ -118,8 +115,7 @@ public sealed class NativeModuleMap
         if (i + 4 > line.Length)
             return false;
 
-        // only private read-only or executable file mappings are candidates; everything else is
-        // anonymous, shared, or writable data we cannot symbolicate
+        // only private read-only or executable file mappings can be symbolicated; the rest are anonymous/shared/writable
         var perms = line.Slice(i, 4);
         if (perms[3] != 'p' || (perms[2] != 'x' && !(perms[0] == 'r' && perms[1] == '-' && perms[2] == '-')))
             return false;

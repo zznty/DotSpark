@@ -3,10 +3,7 @@ using DotSpark.Profiler.Abstractions;
 
 namespace DotSpark.Profiler;
 
-/// <summary>
-/// COM-visible view over <see cref="ProfilerState"/>, published through
-/// <see cref="ProfilerExports.DotSparkProfiler_GetControl"/>.
-/// </summary>
+/// <summary>COM-visible view over <see cref="ProfilerState"/>, published through <see cref="ProfilerExports.DotSparkProfiler_GetControl"/>.</summary>
 [GeneratedComClass]
 internal sealed partial class ProfilerControl : IDotSparkProfilerControl
 {
@@ -19,4 +16,6 @@ internal sealed partial class ProfilerControl : IDotSparkProfilerControl
     public string GetLogPath() => ProfilerState.Instance.LogPath;
 
     public NativeBuffer GetEventBuffer() => ProfilerState.Instance.EventBuffer();
+
+    public long GetSuspendCount() => ProfilerState.Instance.SuspendCount;
 }

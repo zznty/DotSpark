@@ -2,11 +2,8 @@ using DotSpark.Game;
 
 namespace DotSpark.Collection;
 
-/// <summary>
-/// spark's "only ticks over" filter: the adapter reports each completed tick, and samples that do not
-/// fall inside a tick whose duration exceeded the threshold are dropped before aggregation. When no
-/// threshold is configured every sample is accepted.
-/// </summary>
+/// <summary>spark's "only ticks over" filter: samples that do not fall inside a tick whose duration exceeded the
+/// threshold are dropped before aggregation; with no threshold every sample is accepted.</summary>
 public sealed class TickFilter
 {
     private readonly long _thresholdMs;

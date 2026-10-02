@@ -158,6 +158,7 @@ Rules that are ABI, not style:
 | one sidecar per process | the export returns a process-wide singleton; a second module path is rejected with `already connected to '<path>'` rather than silently aliasing state |
 | **no callbacks from sidecar into host** | there is deliberately no `IDotSparkEventSink`. Cross-runtime CCW↔RCW calls in that direction (sidecar calling a host-implemented object from a profiler callback thread) are unverified here and would put host code inside a GC callback. Events travel by the ring instead; the host polls. Adding a sink later requires its own validation item |
 | no P/Invoke, no `Marshal.GetObjectForIUnknown` | classic COM activation is Windows-only; `ComWrappers` + `StrategyBasedComWrappers` is fully managed and works on Linux/macOS |
+| the runtime pause is a **process-wide band**, never a component | while the runtime is suspended every managed thread is stopped, so a sample taken then names the thread's last frame, not the work that caused the stall. The host renders `suspend-started → resume-finished` (see §6.2) as an external band next to the instrumented phases and MUST NOT charge the pause to any component — the reason tag says whether GC, the debugger or a shutdown owns it |
 
 ## 6. ABI of the ring
 
@@ -172,7 +173,8 @@ public struct ProfilerEvent
     public int  Kind;              // 16 ProfilerEventKind
     public int  Flags;             // 20 GC start: generation bitmask (bit i = gen i); otherwise 0
     public long Value;             // 24 GC start: reason (0 other, 1 induced); GC finish: duration ms;
-                                   //    JIT: native code size; module/assembly: HRESULT
+                                   //    JIT: native code size; module/assembly: HRESULT;
+                                   //    suspend start: COR_PRF_SUSPEND_REASON; resume finish: pause ms
     public long Address;           // 32 JIT: code start; module: base load address; otherwise 0
     public long Secondary;         // 40 JIT: FunctionId; module: ModuleId; assembly: AssemblyId
 }
@@ -190,13 +192,13 @@ public struct NativeBuffer        // descriptor returned by GetEventBuffer()
 | property | value |
 |---|---|
 | storage | `ProfilerEvent[4096]` allocated once, pinned with `GCHandle.Alloc(ring, GCHandleType.Pinned)` in the `ProfilerState` constructor |
-| writer | `Record()`: `Interlocked.Increment(ref _head)`, slot = `(sequence - 1) & 4095`, single struct assignment. No lock, no allocation, no I/O — safe from a GC callback |
+| writer | `Record()`: `Interlocked.Increment(ref _head)`, slot = `(sequence - 1) & 4095`, single struct assignment. No lock, no allocation, no I/O — safe from a GC or suspension callback |
 | reader | `GetEventBuffer()` snapshots `head`, derives `Length`/`Offset`; the host reads slots by index. Slots are read without synchronisation: a reader may observe a torn or overwritten slot, which is why `Sequence` exists |
 | loss | more than 4096 events between polls overwrites the oldest. `GetEventCount()` still returns the true monotonic total, so the host reports `dropped = EventCount - consumed` |
-| details | per-slot `string?` (`_details[]`) is written from the JIT/module callbacks and consumed by the **log flusher only**; it is never handed across COM. GC slots always have `null` details |
+| details | per-slot `string?` (`_details[]`) is written from the JIT/module callbacks and consumed by the **log flusher only**; it is never handed across COM. GC and suspension slots always have `null` details |
 | thread-safety rule for implemented kinds | a reader that wants only durable data reads `Sequence` before and after the struct copy and discards the slot when it changed (exactly what `Flush()` does) |
 
-`ProfilerEventKind`: `None=0, GcStarted=1, GcFinished=2, JitCompilationFinished=3, JitCachedFunctionSearchFinished=4, ModuleLoaded=5, ModuleUnloaded=6, AssemblyLoaded=7`.
+`ProfilerEventKind`: `None=0, GcStarted=1, GcFinished=2, JitCompilationFinished=3, JitCachedFunctionSearchFinished=4, ModuleLoaded=5, ModuleUnloaded=6, AssemblyLoaded=7, AttachCompleted=8, SuspendStarted=9, SuspendFinished=10, ResumeStarted=11, ResumeFinished=12, SuspendAborted=13`.
 
 ### 6.1 Text log (the only cross-process-visible output)
 
@@ -205,13 +207,42 @@ public struct NativeBuffer        // descriptor returned by GetEventBuffer()
 | property | value |
 |---|---|
 | path | `DOTSPARK_PROFILER_LOG` if set, else `/tmp/dotspark-profiler-{pid}.log`; reported through `GetLogPath()` |
-| format | one line per event, UTF-8, TSV: `<unixMs>\t<kind-name>\t<detail>\n`; `kind-name` ∈ `none|gc-started|gc-finished|jit|jit-cached|module-loaded|module-unloaded|assembly-loaded` |
-| detail | `module!method` when a detail string exists (JIT); otherwise rendered from the numeric fields: `induced|other gen=<g0..g4>`, `durationMs=<n>`, `addr=0x<hex>`, `length=<n> path` |
+| format | one line per event, UTF-8, TSV: `<unixMs>\t<kind-name>\t<detail>\n`; `kind-name` ∈ `none|gc-started|gc-finished|jit|jit-cached|module-loaded|module-unloaded|assembly-loaded|attach-complete|suspend-started|suspend-finished|resume-started|resume-finished|suspend-aborted` |
+| detail | `module!method` when a detail string exists (JIT); otherwise rendered from the numeric fields: `induced|other gen=<g0..g4>`, `durationMs=<n>`, `addr=0x<hex>`, `length=<n> path`, `<suspend-reason>` (see §6.2). `suspend-finished`, `resume-started` and `suspend-aborted` carry an empty detail |
 | stream | `FileMode.Create`, `FileAccess.Write`, `FileShare.ReadWrite`, `FileOptions.WriteThrough` — a reader can tail it while the profilee runs |
 | cadence | background `Thread` named `DotSparkProfiler.Log`, every 250 ms; runs `Flush()` on shutdown too |
 | tear handling | a slot whose `Sequence` does not equal `expected + 1`, or whose `Sequence` changed between copy and detail read, is skipped |
 | failure | an unwritable path ⇒ `_log = null`, `LogPath = ""`; a write failure ⇒ log stops, ring keeps working. Never retried, never rethrown: logging must not become a retry storm or fault the profilee |
 | truncation | 512-char line buffer; details longer than that are truncated, never split across lines |
+
+### 6.2 Pause band (`suspend-*` / `resume-*`, `COR_PRF_MONITOR_SUSPENDS`)
+
+A full (blocking) GC suspends the runtime: every managed thread stops running managed code. Sampling
+therefore attributes the stall to whatever frame happened to be on each thread, which is wrong — the
+pause is process-wide and belongs to the GC (or the debugger, or shutdown), not to a component. The
+profiler is the only participant with the correct process-wide signal, so it records the suspension
+window and the host renders it as an external band beside the instrumented phases.
+
+| kind | callback | ring `Value` | log detail |
+|---|---|---|---|
+| `suspend-started` | `RuntimeSuspendStarted(reason)` | `COR_PRF_SUSPEND_REASON` | the reason tag, see below |
+| `suspend-finished` | `RuntimeSuspendFinished()` | 0 | empty |
+| `resume-started` | `RuntimeResumeStarted()` | 0 | empty |
+| `resume-finished` | `RuntimeResumeFinished()` | pause length in ms | `durationMs=<n>` |
+| `suspend-aborted` | `RuntimeSuspendAborted()` | 0 | empty |
+
+| property | value |
+|---|---|
+| band | `suspend-started` → `resume-finished`. `resume-finished`'s `durationMs` is exactly that difference (0 when no start was seen for the pause) |
+| reason tags | `gc` (`COR_PRF_SUSPEND_FOR_GC`), `gc-prep` (`…_FOR_GC_PREP`), `other`, `shutdown`, `appdomain-shutdown`, `code-pitching`, `debugger`, `rejit`, `profiler`. The vocabulary is closed — an unknown numeric reason renders as `other`, never as a fabricated tag. `gc` and `gc-prep` both mean "the GC owns this pause" |
+| GC in the band | a **workstation blocking GC disables the EE before the collection body and restarts it after** (`gc/interface.cpp`: `SuspendEE(SUSPEND_FOR_GC)` → `garbage_collect()` → `RestartEE(TRUE)`), so the band covers the whole collection, not only the suspension ramp. A background GC only takes the brief `gc-prep` suspension and resumes while it keeps collecting |
+| `suspend-aborted` | wired to the callback for contract completeness, but **CoreCLR 10 never delivers it**: `Profiler::RuntimeSuspendAborted`/`ProfilerControlBlock::RuntimeSuspendAborted` have no caller anywhere in the VM or GC (verified in `dotnet/runtime`). A host must treat an absent `suspend-aborted` as normal |
+| allocation / locking | the same rule as GC: `Record*` writes one ring slot plus an `Interlocked` increment and, on `resume-finished`, reads two `TickCount64`s. No allocation, no lock, no I/O — the callback runs while the runtime is stopping, and the flusher renders the tag |
+| start-tick semantics | every `suspend-started` overwrites the pending start (a suspension can be attempted more than once), and `suspend-aborted`/`resume-finished` clear it, so the recorded duration always spans the *last* attempt |
+| attach mid-suspension | attaching while a GC already has the runtime suspended delivers `RuntimeResumeStarted`/`Finished` with **no** preceding `suspend-started` (measured). The ring records them, the duration is 0, and the host must ignore a resume it cannot pair — a band may only be opened by a `suspend-started` |
+| counter | `GetSuspendCount()` — `RuntimeSuspendStarted` callbacks since process start, GC and non-GC alike. Appended to `IDotSparkProfilerControl` (members are append-only) |
+| host consumer | `DotSpark.Common/Collection/SidecarLogTailer` (design/12): it opens the band on `suspend-started`, closes it on `resume-finished` **or** `suspend-aborted`, maps a reason starting with `gc` to `gc_pause` and everything else to `ee_suspend`, and adds it to `TickTimelineModel` with `PhaseKind.ProfilerEvent`. It ignores the `durationMs` detail (it closes the band at the second line's own timestamp) |
+| per-thread callbacks | `RuntimeThreadSuspended`/`RuntimeThreadResumed` are enabled by the same mask but deliberately **not** overridden: they fire once per thread per suspension and the spark model has no consumer for them. Silhouette's base returns `E_NOTIMPL`, which the CLR discards at every call site |
 
 ## 7. Load paths
 
@@ -225,7 +256,7 @@ public struct NativeBuffer        // descriptor returned by GetEventBuffer()
 | `DOTSPARK_PROFILER_LOG` | optional log path override |
 | `DOTNET_PerfMapEnabled` | optional C7/C8 without IPC (`3` perfmap, `2` jitdump, `1` both) |
 
-Verified: CoreCLR 10.0.12 loaded the AOT library from these variables, called `Initialize(15)` and delivered `ModuleLoadFinished`, `JITCompilationFinished`, `GarbageCollectionStarted`/`Finished`.
+Verified: CoreCLR 10.0.12 loaded the AOT library from these variables, called `Initialize(15)` and delivered `ModuleLoadFinished`, `JITCompilationFinished`, `GarbageCollectionStarted`/`Finished`, plus `RuntimeSuspendStarted`/`Finished` and `RuntimeResumeStarted`/`Finished` once `COR_PRF_MONITOR_SUSPENDS` was set (§6.2, §12).
 
 ### 7.2 Attach to a running process
 
@@ -236,7 +267,11 @@ new DiagnosticsClient(pid).AttachProfiler(TimeSpan.FromSeconds(15), ProfilerGuid
 * The runtime calls `DllGetClassObject` with the profiler GUID, then `InitializeForAttach(version, clientData)` and finally `ProfilerAttachComplete`.
 * `AttachProfiler` throws `ProfilerAlreadyActiveException` when any profiler is already loaded, and `UnsupportedCommandException` on runtimes without the attach command; NativeAOT targets have no CLR profiling API at all (design/03 D3).
 * Attach cannot replay startup events: only module/method knowledge created *after* attach (plus the runtime's `*DCStart*` replay for the module table) is visible. `InitializeForAttach` must therefore set the same mask and return `S_OK` without depending on any pre-attach callback having run.
-* Status: the code path exists in the sidecar (`InitializeForAttach`); end-to-end attach of *this* module has not been re-measured since the mask was fixed — see §11 V5.
+* Status (measured end to end on .NET 10.0.12, 2026-10-03): **attaching this module works and is the default load path**. Silhouette's base `InitializeForAttach` returns `E_NOTIMPL` (`0x80004001`), which the runtime reports as NOT_ATTACHABLE — the sidecar overrides it and `ProfilerAttachComplete`.
+* The attach payload is the profiler's **log destination as UTF-8 text** (empty keeps `DOTSPARK_PROFILER_LOG`/`/tmp/dotspark-profiler-{pid}.log`); an attached profiler cannot read the target's environment, so this is the only way to steer it. The path must be absolute: it is resolved by the *target* process. `DOTSPARK_PROFILER_RING` is not part of the contract.
+* Measured: attach to a separate CPU-busy .NET process produced `/proc/<pid>/maps` mappings for the library and a 252 KB log with 3186 `gc-started` + 3186 `gc-finished` + 89 `jit` + 1 `attach-complete` entries; a self-attach (`pid == host pid`) additionally makes the in-process COM control live (`events=3773 gc=76 jit=3606`) with mode `attached-inproc`.
+* A process carries the profiler **once**: attaching again to the same target is refused by the runtime, so the host reports `dotspark.sidecar.mode=already-loaded` and expects `SidecarLogPath` to reuse the earlier log.
+* Host side: `DotSpark.Common` bundles the published library under `runtimes/<rid>/native/` (incremental `dotnet publish` target, never fatal when the AOT toolchain is absent) and `Collection/SidecarAttach` performs `Locate` → `AttachProfiler(15 s, ProfilerIdentity.Guid, path, utf8(logPath))` → maps failures to `dotspark.sidecar.error`. A load probe is not activity: `ProfilerControlHost.TryConnect` succeeding only proves the module is present, so "in-process" requires `GetLogPath().Length > 0`.
 
 ### 7.3 Startup with the runtime suspended (deterministic alternative)
 
@@ -255,7 +290,7 @@ This is the only way to get gap-free `JITCompilationStarted`/`ModuleLoadStarted`
 |---|---|---|
 | **detach** | `ICorProfilerInfo3.RequestProfilerDetach(int expectedCompletionMilliseconds)` exists and the runtime calls `ProfilerDetachSucceeded` | DotSpark **never** requests detach. Ending a session is `ProfilerState.Stop()` + the host dropping the reference; a half-detached profiler is a worse failure mode than a stopped one, and re-attach after detach risks `ProfilerAlreadyActiveException` |
 | **a faulting profiler kills the target** | an unhandled exception or AV in a callback is a target crash | every callback body is allocation-free and wrapped where it touches metadata; catches downgrade to "no detail", never propagate. The GC callbacks in particular touch only pre-allocated arrays and `Interlocked` |
-| **reentrancy** | `GarbageCollectionStarted` runs inside a runtime suspension | no locks, no allocation, no I/O, no `Debug`-only string formatting, no calls that can trigger a GC |
+| **reentrancy** | `GarbageCollectionStarted` and the `RuntimeSuspend*`/`RuntimeResume*` callbacks run inside a runtime suspension | no locks, no allocation, no I/O, no `Debug`-only string formatting, no calls that can trigger a GC. The suspend callbacks additionally run while the thread store lock is held, so they must not block |
 | **duplicate activation** | Silhouette's generated `DllGetClassObject` constructs a *new* callback object per activation | all state lives in the `ProfilerState.Instance` static, so a second instance shares one ring, one log and one counter set |
 | **module loaded twice** | the launcher loads the profiler via env; `DotSparkSession` then loads the same path via `NativeLibrary.Load` | `dlopen` returns the existing handle; the host must never `Free` it (pinned statics) and must not load a *different* path (rejected) |
 | **shutdown ordering** | `Shutdown` may run on a different thread than callbacks | `_shutdown = true`, join the flusher (≤2 s), final `Flush()`, dispose the stream. `Volatile`/`Interlocked` only |
@@ -267,6 +302,7 @@ This is the only way to get gap-free `JITCompilationStarted`/`ModuleLoadStarted`
 | callback | measured/expected |
 |---|---|
 | GC start/finish | one struct write + `Interlocked` ≈ tens of ns; no allocation |
+| suspend/resume | 4 slots per suspension (5 when aborted): one struct write + `Interlocked`, plus two `TickCount64` reads on the start and finish pairs. Same tens-of-ns class as GC; `RuntimeThreadSuspended`/`RuntimeThreadResumed` are delivered by the mask but not overridden, so the generated base returns immediately |
 | JIT finished | one metadata lookup (`GetModuleMetaDataImport2` + `GetMethodProps` + `Release`) + name concat; the only allocating path, and it is per compiled method |
 | module load | one `GetModuleInfo` per module + cached by `ModuleId` (16 slots) |
 | flusher | 4 wakes/s, drains ≤4096 slots, writes UTF-8 lines; runs on its own background thread |
@@ -276,9 +312,9 @@ This is the only way to get gap-free `JITCompilationStarted`/`ModuleLoadStarted`
 
 | thread | work |
 |---|---|
-| runtime callback threads (JIT, GC, loader) | `Record*` only |
+| runtime callback threads (JIT, GC, loader, the suspender that runs `RuntimeSuspend*`/`RuntimeResume*`) | `Record*` only |
 | `DotSparkProfiler.Log` (ours, background) | drain ring → text log |
-| host thread | `GetEventCount()`/`GetGcCount()`/`GetJitMethodCount()`/`GetLogPath()`/`GetEventBuffer()` on demand |
+| host thread | `GetEventCount()`/`GetGcCount()`/`GetJitMethodCount()`/`GetSuspendCount()`/`GetLogPath()`/`GetEventBuffer()` on demand |
 
 No profiler-owned thread calls into the runtime except the flusher's `FileStream` writes.
 
@@ -296,6 +332,8 @@ No profiler-owned thread calls into the runtime except the flusher's `FileStream
 | V8 | ring wrap: force >4096 events | `GetEventCount() > 4096`, `NativeBuffer.Length == 4096`, `Offset` advanced; no torn slot is reported (sequence check) |
 | V9 | log robustness: `DOTSPARK_PROFILER_LOG=/proc/nonexistent/x.log` | `GetLogPath()` empty, collection continues, process does not fault |
 | V10 | crash containment: force an exception inside a callback in a scratch build | target survives, event recorded without detail |
+| V11 | pause band: target looping `GC.Collect(2, Forced, blocking: true, compacting: true)` over a live graph of millions of small objects, profiled from the env | `4 × n` `suspend-started`/`suspend-finished`/`resume-started`/`resume-finished` lines, `suspend-started` detail `gc`, `resume-finished` `durationMs` in the same tens-of-ms range as the collection itself |
+| V12 | in-process counter after V11's run: `ProfilerControlHost.TryConnect` then `GetSuspendCount()` | equals the number of forced collections and matches the `suspend-started` line count, proving the appended control member crosses the generated COM vtable |
 
 Regression shape: V2–V4 are one command each against `DotSpark.Bench` (which JITs and GCs on purpose, `design/08-benchmark-harness.md`); V6 is a unit test that needs the built `.so`, so it belongs in an `[Explicit]`/skippable fixture rather than the default run.
 
@@ -310,6 +348,10 @@ Regression shape: V2–V4 are one command each against `DotSpark.Bench` (which J
 | single `.so` carrying both exports | `DllGetClassObject@@V1.0` **and** `DotSparkProfiler_GetControl@@V1.0` in one shared library |
 | managed host calling the export in a process where the same `.so` is the profiler | `NativeLibrary.Load` + `GetExport` + function pointer → `[GeneratedComInterface]` object; `Pid()` returned the calling process, `Ping(41)` → `42`, profiler callbacks kept firing |
 | baseline for the ring constants | `ProfilerEvent` = 8+8+4+4+8+8+8 = 48 B, `Pack = 8`; 4096 slots = 192 KB pinned |
+| suspend band (mask now also sets `COR_PRF_MONITOR_SUSPENDS` = `0x10000`) | target looping forced blocking compacting gen2 collections over ~335 MB of live small objects: 37 each of `suspend-started`/`suspend-finished`/`resume-started`/`resume-finished`, 0 `suspend-aborted`, all `gc`, `durationMs` 11–228 ms with the steady state at 173–180 ms — i.e. the band covers the collection (17 forced collections × ~176 ms), not just the ramp. On a small heap the same loop gave 2710 bands of 0–2 ms |
+| in-process control after the band run | `TryConnect` → `events=1249 gc=200 jit=35 suspends=200 log=/tmp/dotspark-control.log ringLen=1254` for 200 forced collections: the appended `GetSuspendCount()` crosses the generated RCW/CCW |
+| ring contents of that run (read through `NativeBuffer`) | `ring length=1262 stride=48 offset=0`, `ProfilerEvent.Size=48`: `GcStarted=200, GcFinished=200, JitCompilationFinished=40, ModuleLoaded=11, AssemblyLoaded=11, SuspendStarted=200, SuspendFinished=200, ResumeStarted=200, ResumeFinished=200` — the suspension kinds are in the ring, not only in the log |
+| attach path with the same library (`DiagnosticsClient.AttachProfiler` at a running GC loop) | `attach-complete` is the first line, then 12 `suspend-started` / 12 `suspend-finished` / 13 `resume-started` / 13 `resume-finished`, 0 `suspend-aborted`: attach landed inside a suspension, so one `resume-started`/`resume-finished` pair has no `suspend-started` and its `durationMs` is 0 (§6.2) |
 
 ## 13. Open items
 

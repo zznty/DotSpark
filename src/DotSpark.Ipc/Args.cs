@@ -3,10 +3,9 @@ using System.Globalization;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Thrown for malformed command lines; the entry point maps it to exit code 2.</summary>
+/// <summary>Malformed command line; the commands' entry points map it to exit code 2.</summary>
 internal sealed class UsageException(string message) : Exception(message);
 
-/// <summary>Minimal option reader shared by the commands. Unknown options are rejected, not ignored.</summary>
 internal sealed class ArgReader(string[] args)
 {
     private readonly string[] _args = args;

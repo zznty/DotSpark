@@ -23,6 +23,7 @@
     <File Path="design/08-benchmark-harness.md" />
     <File Path="design/09-se-integration.md" />
     <File Path="design/11-verification.md" />
+    <File Path="design/12-tick-timeline.md" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path="AGENTS.md" />

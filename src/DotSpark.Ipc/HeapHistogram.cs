@@ -1,14 +1,13 @@
 namespace DotSpark.Ipc;
 
-/// <summary>A heap histogram could not be produced. <see cref="Permission"/> marks the cases where the
-/// OS refused access to the target, so the command can add the ptrace hint instead of guessing.</summary>
+/// <summary>A heap histogram could not be produced; <see cref="Permission"/> marks an OS refusal of access to the target.</summary>
 internal sealed class HeapAnalysisException(string message, bool permission = false) : Exception(message)
 {
     public bool Permission { get; } = permission;
 }
 
-/// <summary>Flat per-type histogram: entries are already ranked (bytes desc, then instances desc, then
-/// type ordinal) because <c>SparkDataBuilders.BuildHeap</c> assigns <c>order</c> from stream position.</summary>
+/// <summary>Flat per-type histogram. Entries must already be ranked (bytes desc, instances desc, type
+/// ordinal): <c>SparkDataBuilders.BuildHeap</c> assigns <c>order</c> from stream position.</summary>
 internal sealed class HeapHistogram
 {
     public required IReadOnlyList<(string Type, int Instances, long Bytes)> Entries { get; init; }
@@ -22,15 +21,11 @@ internal sealed class HeapHistogram
     /// <summary>Distinct type names seen, before the cap.</summary>
     public required int TypeCount { get; init; }
 
-    /// <summary>
-    /// False when ClrMD reported the GC structures as not valid for traversal (the runtime was mutating
-    /// the heap when the dump was taken). The walk still runs — SOS needs <c>-ignoreGCState</c> for the
-    /// same data — but the numbers can be inconsistent.
-    /// </summary>
+    /// <summary>True when ClrMD reported the GC structures as not valid for traversal (the heap was being
+    /// mutated): the walk still runs, but the numbers can be inconsistent.</summary>
     public bool GcStateInvalid { get; init; }
 }
 
-/// <summary>Accumulates name-keyed type statistics and ranks them for the spark heap artifact.</summary>
 internal sealed class HistogramBuilder
 {
     private readonly Dictionary<string, (long Count, long Bytes)> _byName = new(StringComparer.Ordinal);

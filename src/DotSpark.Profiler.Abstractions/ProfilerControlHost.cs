@@ -3,16 +3,11 @@ using System.Runtime.InteropServices.Marshalling;
 
 namespace DotSpark.Profiler.Abstractions;
 
-/// <summary>
-/// Loads a <c>DotSparkProfiler</c> sidecar module and exposes its <see cref="IDotSparkProfilerControl"/>.
-/// </summary>
-/// <remarks>
-/// The module handle, the single exported entry point, the <see cref="ComWrappers"/> instance and the
-/// returned RCW are pinned in statics for the process lifetime: the control object is refcounted
-/// through its CCW, and releasing the RCW would tear it down while the profilee is still live.
-/// Loading a path the CLR already mapped as the profiler resolves to the same handle, so this is also
-/// how a process reads its own sidecar's counters.
-/// </remarks>
+/// <summary>Loads a <c>DotSparkProfiler</c> sidecar module and exposes its <see cref="IDotSparkProfilerControl"/>.
+/// The module handle, the single exported entry point, the <see cref="ComWrappers"/> instance and the returned RCW
+/// are pinned in statics for the process lifetime: the control object is refcounted through its CCW, and releasing
+/// the RCW would tear it down while the profilee is still live. Loading a path the CLR already mapped as the
+/// profiler resolves to the same handle, so this is also how a process reads its own sidecar's counters.</summary>
 public static class ProfilerControlHost
 {
     public const string EntryPointName = "DotSparkProfiler_GetControl";
@@ -33,8 +28,7 @@ public static class ProfilerControlHost
         {
             if (s_modulePath is not null && !SamePath(s_modulePath, modulePath))
             {
-                // One sidecar per process: the entry point resolves to a process-wide singleton, so a
-                // second module would silently hand back the first one's state.
+                // One sidecar per process: the entry point resolves to a process-wide singleton, so a second module would silently hand back the first one's state.
                 control = null;
                 error = $"already connected to '{s_modulePath}'";
                 return false;

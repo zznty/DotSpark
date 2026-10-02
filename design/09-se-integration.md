@@ -3,11 +3,11 @@
 `DotSpark.Se` is the CringePlugin that hosts DotSpark inside Space Engineers. It owns **no** collection logic:
 it implements `IGameAdapter`, drives the collector host, and exposes start/stop/export through the launcher.
 
-Existing scaffold: `src/DotSpark.Se/DotSpark.Se.csproj` (`net10.0-windows`, `win-x64`,
-`EnableWindowsTargeting`, `EnableDynamicLoading`, `PackageType=CringePlugin`, `IsPackable=false`,
-`PackageReference CringePlugins` with `ExcludeAssets="runtime;native"`,
-`PackageReference CringePlugins.MSBuild PrivateAssets="All"`, `ProjectReference DotSpark.Common`).
-No source files exist yet.
+As built: `src/DotSpark.Se/DotSpark.Se.csproj` (`net10.0-windows`, `win-x64`, `EnableWindowsTargeting`,
+`EnableDynamicLoading`, `PackageType=CringePlugin`, `IsPackable=true`, `PackageReference CringePlugins` with
+`ExcludeAssets="runtime;native"`, `PackageReference CringePlugins.MSBuild PrivateAssets="All"`,
+`ProjectReference DotSpark.Common`) plus `Plugin.cs` (lifecycle), `SeChannelAdapter.cs` (channel degradation,
+§5), `SeGameAdapter.cs` (the `IGameAdapter` implementation), `SeConfig.cs` and `SeProfilerTargets.cs`.
 
 Ground truth for the host: `~/projects/se-launcher/preview` (`CringePlugins/Abstractions/*`,
 `CringePlugins/Loader/*`, `CringeLauncher/Launcher.cs`, `TestPlugin/Plugin.cs`,
@@ -24,7 +24,7 @@ Ground truth for the host: `~/projects/se-launcher/preview` (`CringePlugins/Abst
 | `EnableWindowsTargeting` | `true` | lets Linux CI build the project |
 | `EnableDynamicLoading` | `true` | produces `DotSpark.Se.deps.json` so the loader's `DerivedAssemblyLoadContext` can resolve the plugin's own dependencies (`PluginMetadata` + `DerivedAssemblyLoadContext`) |
 | `PackageType` | `CringePlugin` | the launcher's `IPluginProvider.PackageTypes` set drives which loader handles the package |
-| `IsPackable` | **must become `true`** for installability | the template plugin (`CringePlugins.Templates/.../Plugin/$projectName$.csproj`) is packable and carries `PackageId`, `Title`, `Description`, `PackageIcon`; the launcher's package list is fed by nupkgs. The scaffold's `false` means "builds, not installable" |
+| `IsPackable` | `true` (as built) | the template plugin (`CringePlugins.Templates/.../Plugin/$projectName$.csproj`) is packable and carries `PackageId`, `Title`, `Description`; the launcher's package list is fed by nupkgs, so `false` would mean "builds, not installable" |
 | `PackageId` | `DotSpark.Se` | key under which the plugin appears in the launcher's `packages.json`/plugin list |
 | `AssemblyName` | `DotSpark.Se` | `PluginMetadata.ReadFromEntrypoint` uses the assembly name as `Id` |
 | `Title` | `DotSpark` | shown in the launcher's plugin list (`PluginMetadata.Name` from `AssemblyTitleAttribute`); falls back to the assembly name when absent |
@@ -122,37 +122,77 @@ being consumed. Every exception thrown out of `Init`/`Update`/`Dispose`/`HandleI
 after which `Update()` is **no longer called for the rest of the session**
 (`PluginWrapper.Update`: `if (HasError) return;`). This is the integration's hardest constraint.
 
-## 3. Plugin composition
+## 3. Plugin composition (as built)
 
 ```
 src/DotSpark.Se/
-  Plugin.cs          SePlugin : IPluginWithServices, IHandleInputPlugin   (the single IPlugin type)
-  SeGameAdapter.cs   IGameAdapter implementation
-  SeConfig.cs        config POCO + Default
-  SeCollectorHost.cs owns the collection session: start/stop/export, adapter wiring
-  SePanel.cs         IRenderComponent: ImGui controls (start/stop/export/status)
+  Plugin.cs              Plugin : IPluginWithServices (the single IPlugin type): lifecycle, session ownership
+  SeChannelAdapter.cs    IGameAdapter decorator: probes the adapter, degrades stubbed channels, records provenance
+  SeGameAdapter.cs       IGameAdapter implementation: host facts implemented, game members are hard stubs
+  SeConfig.cs            config POCO (`dotspark.json`) + Default
+  SeProfilerTargets.cs   the Space Engineers hooks the stubs name, as strings
 ```
 
-`SePlugin`:
+The plugin's public surface *is* the launcher's control surface — a UI panel (§7) and a hotkey are not built yet,
+this iteration is the lifecycle they would drive:
 
-* `RegisterServices(services)`: `services.AddSingleton<SeConfig>? no (config comes from ConfigHandler)`,
-  `services.AddSingleton<SeGameAdapter>()`, `services.AddSingleton<SeCollectorHost>()`,
-  `services.AddSingleton<SePanel>()`.
-* `Init(IPluginContext context)`: resolve `ConfigHandler` → `RegisterConfig<SeConfig>("dotspark", SeConfig.Default)`;
-  resolve `SeGameAdapter` + `SeCollectorHost`; resolve `RenderHandler` → `RegisterComponent(sePanel)`;
-  build the `DotSparkOptions` from config; if `AutoStart` and the game is already at a session, start collection.
-* `Update()`: pump the collector host (`Host.Tick()` — non-blocking: drain the tick queue, flush window stats,
-  publish live stats every 10 s when the viewer socket is open). Never throws: the body is wrapped in a
-  `try/catch` that logs and disables the feature instead of propagating (a thrown exception would
-  permanently brick the plugin per §2).
-* `HandleInput()`: hotkey toggles collection (`SeConfig.Hotkey`, default `Ctrl+Shift+P`); reads the SE input
-  API and is a no-op when the hotkey is not pressed.
-* `Dispose()`: `Host.StopAndExport()` (best effort, bounded by 5 s), unregister the render component, dispose
-  the adapter.
+| Member | What it does |
+|---|---|
+| `static RegisterServices(IServiceCollection)` | registers `SeGameAdapter` in the plugin's own container |
+| `Init(IPluginContext)` | resolves the adapter and `dotspark.json`, then calls `OnSessionLoad()`. Never throws |
+| `OnSessionLoad()` | attaches the background ring profiler. Idempotent |
+| `StartProfiler()` | stops the background profiler, starts a foreground run that exports itself at the end. Idempotent while one runs |
+| `StopProfilerAndExport(out samplerPath, out healthPath)` | ends the foreground run, writes `.sparkprofile` + `.sparkhealth`, resumes the background profiler. Paths are empty when the export failed |
+| `TakeProfile()` | exports the retained history of the collecting session **without stopping it** (the "what just happened" button); returns the path |
+| `StopBackgroundProfiler()` | stops the background profiler and discards its ring. Idempotent |
+| `StartLive()` | opens the viewer channel of the collecting session, returns the URL |
+| `Ring` | `(Windows, Nodes, Samples)` of the background ring, or `null` while it is not collecting |
+| `BackgroundRunning` / `ForegroundRunning` / `LastError` | status for a launcher UI; `LastError` is the last failure of an entry point, cleared by the next success |
+| `Update()` | live-statistics pump, once per launcher frame; never throws |
+| `Dispose()` | stops both sessions, disposes the adapter and the config reference |
+
+No public method throws: the host treats an exception out of an entry point as fatal for the whole plugin
+(`PluginWrapper` stops calling `Update()` for the rest of the session, §2), so failures land in `LastError` instead.
+
+### 3.1 Attach point: session load, not process start (deliberate)
+
+`PluginsLifetime` adds the plugin to `MyPlugins.m_plugins`; Space Engineers calls `IPlugin.Init` during game boot,
+with the game assemblies loaded and the first frame not yet run — the point at which spark's background profiler
+starts. `Init` builds the adapter, registers/reads `dotspark.json` and calls `OnSessionLoad()`, which starts a
+session with `Background = true`, `BackgroundWindows`/`PruneIntervalSeconds` from config, the bundled sidecar and
+artifacts under `<plugin directory>/dotspark`. Calling `Init`/`OnSessionLoad` twice does not stack sessions.
+
+**There is no startup profiler path, on purpose.** The window from process start to session load is not covered: the
+CLR is up before any plugin is, and CringePlugins has no hook earlier than `Init`. What that costs is bounded and
+recorded here as a decision, not as a gap to close:
+
+* the EventPipe session is created with `requestRundown: true`, so the rundown still supplies method/module metadata
+  for managed code that was JIT-compiled before the attach — those frames are named when sampled;
+* what is genuinely missing is the **JIT/module *event records*** of pre-attach compilations (no "compiled at t"
+  record), not the ability to name them;
+* at session load the game assemblies are up and the loop is about to run, which is when the code worth profiling
+  first runs, so samples, GC, counters and health cover the whole interesting period.
+
+### 3.2 A foreground profile stops the ring, runs, exports, resumes
+
+One process carries one EventPipe session at a time, so `StartProfiler()` follows spark's ordering:
+
+1. the background profiler is stopped — and its retained history is *dropped*, exactly like spark's; take a
+   snapshot first (`TakeProfile`) if the last hour matters;
+2. a fresh session starts with `Background = false` and `foregroundProfilerIntervalMicros`, and exports itself when
+   it ends, so no caller needs a separate save step (`--save-to-file` semantics);
+3. `StopProfilerAndExport` writes `dotspark-<timestamp>.sparkprofile` and `.sparkhealth` into the plugin's
+   `dotspark/` directory and then re-attaches the background profiler if step 1 suspended a running one; an explicit
+   `StopBackgroundProfiler()` clears that flag, so a foreground run never resurrects a ring the user turned off, and a
+   foreground run that fails to start resumes the ring immediately.
+
+The ring also stays bounded without game ticks: `DotSparkSession.Start()` runs a prune timer
+(`PruneIntervalSeconds`), because nothing rotates `TickCompleted` in Space Engineers yet (§4).
 
 ## 4. `SeGameAdapter`
 
-`SeGameAdapter : IGameAdapter` (`src/DotSpark.Common/Game/IGameAdapter.cs`). This is the complete member list
+`SeGameAdapter : IGameAdapter` (`src/DotSpark.Common/Game/IGameAdapter.cs`). `PhaseTimeline` is the one member
+added after this table was written; it is listed with the stubs because it returns `null` today. This is the complete member list
 Space Engineers must supply, with the implementation status for this iteration:
 
 | Member | This iteration | Mechanism / reason |
@@ -160,87 +200,128 @@ Space Engineers must supply, with the implementation status for this iteration:
 | `Name` | implemented | `"Space Engineers"` (constant) |
 | `Version` | implemented | the `Sandbox.Game` assembly carrying `MySandboxGame` (resolved from the session's own types, since `Assembly.GetEntryAssembly()` is the launcher) `AssemblyInformationalVersion`, falling back to `FileVersionInfo` of the game executable |
 | `PlatformType` | implemented | `PlatformType.Server` when dedicated (`MyAPIGateway.Utilities.IsDedicated`), else `PlatformType.Client`; the dedicated launcher runs the plugin in both, so this must be runtime-decided, not compile-time |
-| `KnownSources` | implemented | `IPluginContext.Plugins` (CringePlugins) mapped to `SourceEntry(meta.Name, meta.Version.ToString(), null, null, Builtin: false)`; plus Torch-side plugins discovered by scanning loaded assemblies whose `Location` sits under the game's `Plugins`/`Mods` directories. Deterministic order (sorted by name) |
+| `KnownSources` | **stub** | planned: `IPluginContext.Plugins` (CringePlugins) mapped to `SourceEntry(meta.Name, meta.Version.ToString(), null, null, Builtin: false)`, plus Torch-side plugins discovered by scanning loaded assemblies whose `Location` sits under the game's `Plugins`/`Mods` directories; deterministic order (sorted by name) |
 | `CurrentTick` | **stub** | `NotImplementedException` — SE exposes `MySandboxGame.Static.SimulationFrameCounter` and the update thread, but hooking the tick boundary so that a *dense* tick index is readable from the collector thread requires a Harmony patch on `MySandboxGame.Update` (Torch-style) that this iteration does not install |
 | `LastTickDurationMs` | **stub** | same hook; without it there is no trustworthy per-tick duration on the collector thread |
 | `TickCompleted` | **stub (event accessors throw)** | no tick hook exists; an event that never fires would silently produce `ticks = 0` window statistics. Both `add` and `remove` throw `NotImplementedException`, which is observable at subscribe time (see §5 for the collector's handling) |
 | `PollWorldInfo()` | **stub** | SE world counts require a main-thread walk (`MyAPIGateway.Entities.GetEntities(List<IMyEntity>, Func<IMyEntity,bool>)`, `MySession.Static.Players.GetOnlinePlayers()`); calling that from the collector thread would raise the game's thread-affinity exception (`MySandboxGame.Static.UpdateThread` check). The eventual implementation queues a request onto the update thread and publishes an immutable snapshot from `Update()` |
-| `PlayerCount` | implemented (cheap path) | `MySession.Static.Players.GetOnlinePlayers().Count` — already main-thread-only, so it is sampled inside `Update()` and cached; the property returns the last cached value |
-| `ServerConfigurations` | implemented | parse the dedicated server config (`SpaceEngineers-Dedicated.cfg`, XML) from the launcher-provided path; when running as a client, expose the client's own config path. Keys are the XML element names, values are the element text — the same shape spark's `ServerConfigProvider` produces |
-| `ExtraMetadata` | implemented | `dotspark.plugin.version`, `dotspark.game.dedicated`, `dotspark.torch` (present/absent), `dotspark.synthetic` (mirrors doc 07 §2.5) |
-| `Dispose()` | implemented | unsubscribes from hosts, drops caches |
+| `PlayerCount` | **stub** | planned: `MySession.Static.Players.GetOnlinePlayers().Count` — main-thread-only, so it would be sampled inside `Update()` and cached, with the property returning the last cached value |
+| `ServerConfigurations` | **stub** | planned: parse the dedicated server config (`SpaceEngineers-Dedicated.cfg`, XML) from the launcher-provided path, or the client's own config; keys are the XML element names, values the element text — the shape spark's `ServerConfigProvider` produces |
+| `ExtraMetadata` | implemented | `dotspark.adapter`, `dotspark.platform`, `dotspark.game.version` (the game assembly version) and `dotspark.plugin.version`; the session adds its own keys (`dotspark.engine`, `dotspark.retainedWindows`, …), and §5 adds the channel provenance |
+| `PhaseTimeline` | **stub (`null`)** | the tick timeline carrier. Planned: return an `IPhaseTimelineSource` whose phases are SE's tick phases (`Frame/Update`, `Update/Network`, `Update/Replication`, `Update/SessionComponents`, `Update/Gps`, `Physics`, `Scripts`) and whose spans come from Harmony prefix + **finally** exit hooks applied through the `harmony-rejit-prototype` runtime's managed ReJIT (`RequestPatch`). Returns `null` today, which the session reads as "no timeline" rather than as an error — the sampler and the ring are unaffected (design/12 §2) |
+| `Dispose()` | implemented | idempotent; there are no host subscriptions to release yet |
 
 Stub policy (this is the deliberate part, per `AGENTS.md`):
 
+* `TickCompleted`'s accessors throw rather than store a handler: an event that never fires would silently
+  produce `ticks = 0` window statistics. The throw is observable at subscribe time, which is where the
+  capability is discovered — by `SeChannelAdapter` (§5), since the plugin is the only consumer.
+* `KnownSources`, `PollWorldInfo()`, `PlayerCount` and `ServerConfigurations` are stubs too in this iteration:
+  each one needs either a game-hook-free host read that has not been written yet or a main-thread walk, and a
+  fabricated value would be worse than an explicit failure. §5 states what a session does with them meanwhile.
 * A member that cannot be implemented correctly is a **hard stub** (`throw new NotImplementedException("...")`)
-  with a message naming the missing hook, never a plausible-looking zero or a fabricated value. A `0` tick
-  count would silently produce a profile whose window statistics claim "no ticks", which is worse than an
-  explicit failure.
-* `TickCompleted`'s accessors throw rather than store a handler: the collector's subscribe step is where the
-  capability must be discovered (`design/01-collection.md`), and a subscription that cannot be served should
-  fail loudly once, not silently forever.
-* `PlayerCount` and `ServerConfigurations` are implemented because they are useful without the tick hook and
-  do not need a Harmony patch.
-* `PollWorldInfo()` returns `null` instead of throwing when the world is not loaded yet (main menu, loading
-  screen): "no world" is a legitimate state, not a missing feature.
+  with a message naming the missing hook. The stub *messages* are load-bearing: §5 copies them into the
+  exported profile's metadata, so a profile says which channel was missing and what it needs.
 
-## 5. Collector-side capability handling
+## 5. Channel degradation (`SeChannelAdapter`)
 
-`DotSpark.Common` may not assume an adapter is complete. The rule (owned by `design/01-collection.md`, relied
-on here):
+`DotSpark.Common` may not assume an adapter is complete, but it reads adapter members synchronously at every stage:
+the session constructor reads four of them through `SparkEnvironment.From`, `Start()` subscribes `TickCompleted`
+*before* it opens the EventPipe session, and `Stop()`/`TakeSnapshot()` read the world and tick members on their way
+to `FinalizeWindowStatistics`. A stubbed member therefore takes the whole session down rather than one channel —
+measured: with `SeGameAdapter` as built, `new DotSparkSession(adapter, options)` throws `NotImplementedException`
+from `KnownSources` before any channel exists.
 
-| Probe | Outcome |
-|---|---|
-| `TickCompleted += handler` throws `NotImplementedException` | the tick channel is disabled for the session; `WindowStatistics.ticks = 0`, `tps`/`mspt` are written as `-1`, `metrics.tps`/`metrics.tick_duration` are omitted, `number_of_ticks = 0` |
-| `CurrentTick` throws | same |
-| `PollWorldInfo()` returns `null` | world fields (`players`/`entities`/`tile_entities`/`chunks`) written as `-1`; `metrics.world_info` omitted |
-| `KnownSources` empty | `sources` map empty; the viewer shows no plugin list |
-| `ServerConfigurations`/`ExtraMetadata` throw | treated as empty maps, one warning line in the CLI output |
+The plugin contains that at its own seam instead of weakening the stubs. `SeChannelAdapter` (internal, in
+`DotSpark.Se`) implements `IGameAdapter`, forwards to `SeGameAdapter`, probes every member once in its constructor
+(so the table is complete even for a member a session never reads — `CurrentTick` is one today) and degrades a
+member that still throws `NotImplementedException`:
 
-No probe may throw out of the collection loop: `NotImplementedException` from the adapter is caught at the
-channel-init site, recorded as `channel.tick = unavailable`, and the collector continues with the remaining
-channels (sampling, perfmap/rundown symbolication, counters, GC polling, health). This is the same
-degradation contract as a missing perfmap file (doc 04 §9) — a partial profile is worth producing; a crash
-inside a game is not.
+| Member | Degraded value | Channel |
+|---|---|---|
+| `TickCompleted` | no-op event that never fires (the subscription must not abort `Start()`) | ticks |
+| `CurrentTick` | `0` | ticks |
+| `LastTickDurationMs` | `0` | ticks |
+| `PollWorldInfo()` | `null` → no world counts, `metrics.world_info` omitted | world |
+| `PlayerCount` | `0` | world |
+| `ServerConfigurations` | empty map | server config |
+| `KnownSources` | empty list → the viewer shows no plugin list | sources |
+| `ExtraMetadata` | the adapter's own keys plus the channel table | provenance |
+
+The returned value is a placeholder and the profile says so: every member's outcome is recorded in the adapter's
+`ExtraMetadata` under `dotspark.channel.<member>` — `available`, or `unavailable: <ExceptionType>: <message>` where
+the message is the stub's, naming the Space Engineers hook that has to be installed. `DotSparkSession` copies the
+adapter's metadata into `extra_platform_metadata` of every artifact, so a snapshot taken in Space Engineers lists
+exactly which channels were missing, e.g.
+
+```
+dotspark.channel.tickCompleted     = unavailable: NotImplementedException: TickCompleted requires the Space
+                                     Engineers hook "MySandboxGame.Update tick counter (...)", which this
+                                     iteration does not install
+dotspark.channel.serverConfigurations = unavailable: NotImplementedException: ServerConfigurations requires ...
+dotspark.channel.extraMetadata     = available
+```
+
+Rules of the seam:
+
+* only the stub signature (`NotImplementedException`) is degraded; any other exception is a real defect and
+  propagates into the entry-point guard (`LastError`) instead of being hidden;
+* a degraded session still produces a complete profile of the channels that work — sampling, symbolication
+  (rundown/perfmap), counters, GC polling and health never needed a game hook (design/09 §4);
+* nothing is faked in the artifact: `WindowStatistics` for a session with no tick channel carries `ticks = 0` and no
+  `tps`/`mspt` claim, `metrics.tps`/`metrics.tick_duration` are omitted (`design/01-collection.md`), and
+  `number_of_ticks` is `0`. The metadata key, never the degraded value, is what reports the channel as missing;
+* `Dispose()` is deliberately not forwarded: `DotSparkSession.Dispose()` disposes its adapter and the plugin shares
+  one instance between its background and foreground sessions, so the adapter is owned by `Plugin.Dispose()`;
+* the wrapper also keeps `PollWorldInfo()`'s contract from §4 ("no world" is a legitimate state): whether a future
+  implementation returns `null` or throws, the session sees no world.
+
+**Why the probe lives in the plugin, not in `DotSpark.Common`.** `design/01-collection.md` describes the
+degradation contract as a collector concern, and long term that is where it belongs. It is a deliberate non-goal for
+now: with a single real adapter, a probe in `Common` would be shape built for one caller, and the constructor path
+(`SparkEnvironment.From` reads four members before any channel-init site exists) would still need a plugin-side
+guard, so the class would move without removing this one. The justification for moving it is a **second real
+`IGameAdapter`** — a second game, or a bench adapter exercised the same way — at which point the table becomes a
+shared contract; until then it is one class and one table in the plugin, and the stub policy of §4 stays intact.
 
 ## 6. Configuration
 
-Registered as `dotspark.json` next to the launcher's other configs
-(`ConfigHandler.RegisterConfig<SeConfig>("dotspark", SeConfig.Default)`, reloadable while running).
+Registered as `dotspark.json` in the launcher's config directory
+(`ConfigHandler.RegisterConfig("dotspark", SeConfig.Default)` in `Init`; camelCase keys via the handler's
+`JsonSerializerDefaults.Web` options, written with defaults and backed up when invalid, hot-reloadable). Values are
+read when a session starts, so a reload applies to the next start. A host without a `ConfigHandler` is fine — the
+plugin falls back to the same defaults.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `Enabled` | `true` | master switch; when false the plugin loads but does nothing |
-| `AutoStart` | `false` | start collection when a session begins |
-| `IntervalMicros` | `4000` | sampling interval (`DotSparkOptions.IntervalMicros`) |
-| `OutputDirectory` | `<launcher>/dotspark` | artifact output |
-| `LiveUpload` | `true` | open a bytesocks channel and upload profiles via bytebin |
-| `BytebinUrl` / `BytesocksHost` / `ViewerUrl` | the `DotSparkOptions` defaults | relay endpoints |
-| `HeapOnExport` | `false` | collect a `.sparkheap` alongside the profile (submits to the doc 07 §1.4 consent gate: the panel asks for confirmation) |
-| `EnableProfilerSidecar` | `true` | use `DotSpark.Profiler` for startup-attached JIT names and GC reasons |
-| `EnablePerfMap` | `false` | Linux-only; on Windows the sidecar is the JIT-name source, so the default is off |
-| `Grouping` | `ByPool` | `ThreadGrouping` |
-| `OnlyTicksOverMs` | `-1` | ticked aggregation threshold once the tick hook lands |
-| `Hotkey` | `Ctrl+Shift+P` | start/stop toggle |
+| `backgroundProfiler` | `true` | attach the ring profiler at session load; `false` means profiling only happens during a foreground run |
+| `backgroundProfilerWindows` | `60` | retained history in 60 s windows (60 = one hour, spark's background retention); the ring never exceeds it |
+| `backgroundProfilerPruneSeconds` | `60` | how often the retained history is pruned when nothing else rotates the ring |
+| `foregroundProfilerIntervalMicros` | `4000` | sampling interval of a user-started foreground profile (`DotSparkOptions.IntervalMicros`); the ring keeps the 4 ms default |
+| `sidecarEnabled` | `true` | attach the bundled NativeAOT profiler sidecar to the session (JIT method names, GC reasons) |
 
-## 7. Launcher UI: start, stop, export
+Artifacts always go to `<plugin directory>/dotspark`: snapshots are `dotspark-snapshot-<timestamp>.sparkprofile`,
+foreground exports are `dotspark-<timestamp>.sparkprofile`/`.sparkhealth`, and the sidecar log and
+`dotspark-trust.json` (viewer channel keys) live there too.
 
-`SePanel : IRenderComponent` (registered through `RenderHandler.RegisterComponent`) renders inside the
-launcher's ImGui frame; it is the whole UI surface for this iteration:
+## 7. Launcher UI (not built yet)
 
-| Control | Action |
+No `IRenderComponent` ships in this iteration: the plugin is controlled through its lifecycle methods (§3), which a
+later `SePanel` and the `IHandleInputPlugin` hotkey would both drive — that single control path is why the methods,
+not the session, own the state machine. The planned shape, for the panel to implement:
+
+| Control | Call |
 |---|---|
-| **Start** | `SeCollectorHost.Start()`: build `SparkEnvironment.From(adapter, options)`, construct the chain (doc 04 §3), open the channels that probe as available (§5), optionally `ViewerSocket` (doc 06) |
-| **Stop & save** | `StopAndExport()`: stop channels, build `SamplerData`/`HealthData`, write `.sparkprofile`/`.sparkhealth` into `OutputDirectory`, optionally upload through bytebin and print/open the viewer URL |
-| **Export heap** | `HEAP` button; asks for confirmation (blocking gen2 GC + heap walk, doc 07 §1.4), then ClrMD-walks the game process and writes `.sparkheap` |
-| **status line** | pid, elapsed time, ticks (or `ticks: unavailable`), sample count, bytes of the last payload, live-socket state (`untrusted`/`trusted`/closed) |
-| **Open folder** | `Process.Start` on `OutputDirectory` (must not block the ImGui frame: fire and forget) |
+| **Profile now** | `TakeProfile()` — writes a `.sparkprofile` of the retained history and keeps the ring rolling |
+| **Start / stop** | `StartProfiler()` / `StopProfilerAndExport(out sampler, out health)` — the foreground run saves on stop |
+| **Background off** | `StopBackgroundProfiler()` |
+| **Live** | `StartLive()` — the viewer URL for the collecting session |
+| **status line** | `Ring` (`windows/nodes/samples` of the retained history), `BackgroundRunning`/`ForegroundRunning`, `LastError`, and the `dotspark.channel.*` entries of a snapshot's metadata for the degraded channels |
+| **Export heap** | ClrMD walk of the game process (doc 07); the consent gate and the measured pause belong to the panel |
 
-`SePanel.OnFrame()` never blocks: export runs on a background task and publishes progress through a
-`volatile` state field the frame reads. The heap consent prompt is the only modal interaction.
-
-The `IHandleInputPlugin` hotkey path calls the same `Start`/`StopAndExport` methods, so the UI and the hotkey
-cannot drift.
+`SePanel.OnFrame()` would run inside the ImGui frame and must not block: `TakeProfile`/`StopProfilerAndExport` write
+files synchronously, so a panel has to run them on a background task and publish progress through a `volatile` field
+the frame reads.
 
 ## 8. Packaging and deployment
 
@@ -259,27 +340,40 @@ second copy of `DotSpark.Common`'s transitive native assets beyond what the mana
 
 | Failure | Effect | Handling |
 |---|---|---|
-| Any exception escapes `Init`/`Update`/`Dispose`/`HandleInput` | `PluginWrapper` logs, notifies, and stops calling `Update()` for the session | all four entry points wrap their bodies; internal failures disable the feature, not the plugin |
+| Any exception escapes `Init`/`Update`/`Dispose` | `PluginWrapper` logs, notifies, and stops calling `Update()` for the session | the lifecycle entry points wrap their bodies and report through `LastError` instead of throwing |
+| A lifecycle call happens on a host without the launcher's services, or before `Init` | nothing happens | `Init` degrades when `ConfigHandler`/`SeGameAdapter` cannot be resolved, and the session methods are no-ops while no adapter exists |
+| The background profiler cannot start (EventPipe failure, stubbed channel) | no ring is attached, `LastError` names the reason | the plugin stays healthy; a foreground run (`StartProfiler`) is still possible, and §5 keeps a stubbed adapter from being the cause |
+| An adapter member throws something other than the stub signature while a session is live | the call aborts (Common does not guard adapter calls) | it is a real defect and is not degraded: it surfaces in `LastError` on the entry point that triggered it (§5) |
 | Two `IPlugin` types in the assembly | loader throws at discovery | exactly one plugin class; no test double in the shipping assembly |
 | SE update changes `MySandboxGame`/`MySession` shape | stubs stay stubs (they throw), implemented members break at the reflection/API boundary | the implemented members are few by design; Torch/Harmony patches are the only place that binds to SE internals, and none are installed yet |
-| Collection started before the world is loaded | world counts `null`, `PlayerCount = 0` | `PollWorldInfo()` returns `null`; start is gated on `MyAPIGateway.Session is not null` |
-| Heap walk while the game is ticking | gen2 GC + suspended threads → visible hitch | consent gate; the pause is measured and recorded in `extra_platform_metadata["dotspark.heap.pause_ms"]` |
-| Plugin runs in the dedicated server without a UI | `RenderHandler` still exists (headless ImGui), panel renders nowhere | start/stop still work through config `AutoStart` + hotkey; the panel must not be the only control path |
-| Artifact directory not writable | export fails | error surfaced in the panel + log; the session keeps running |
-| Windows: `EnablePerfMap` | perfmap is Linux-only | `EnablePerfMap` defaults to `false` in `SeConfig`; the sidecar is the JIT-name source |
+| A session is attached before a world is loaded | the session starts regardless; world counts are absent | §5 degrades `PollWorldInfo()` to "no world", which is the same state as the main menu: a legitimate state, not a failure |
+| Heap walk while the game is ticking | gen2 GC + suspended threads → visible hitch | not built yet (§7); the consent gate and the measured pause belong to the panel |
+| Plugin runs in the dedicated server without a UI | no panel exists to click | the lifecycle API is the only control path and needs no UI: `backgroundProfiler` attaches the ring at session load, `TakeProfile`/`StopProfilerAndExport` are callable from anywhere |
+| Artifact directory not writable | export/snapshot fails | the path is returned empty and `LastError` carries the exception; the session keeps running |
+| Windows and `DOTNET_PerfMapEnabled` | perfmap is Linux-only | `DotSparkSession.Start()` enables it only on `OperatingSystem.IsLinux()`; on Windows the sidecar is the JIT-name source |
 
 ## 10. Verification
 
-Unit-testable without SE (in `test/DotSpark.Tests`):
+The plugin assembly itself needs the launcher host and `net10.0-windows`, so it has no unit tests; the portable
+half (`SeGameAdapter`, `SeChannelAdapter`, `SeConfig` — no `CringePlugins` reference) is smoke-testable directly:
+compile those three files into a `net10.0` harness that references `DotSpark.Common`, drive a real
+`DotSparkSession` against them and read the artifacts back. Measured that way for this iteration:
 
-* `SeGameAdapter` with a fake host: `KnownSources` mapping from a synthetic `ImmutableDictionary<string,PluginMetadata>`
-  (order deterministic, `Builtin = false`), `ExtraMetadata` contents, `ServerConfigurations` parse from a
-  fixture cfg.
-* Stub contract: invoking each stubbed member throws `NotImplementedException`; `PollWorldInfo()` returns
-  `null` when no world is loaded; `TickCompleted += null` still throws.
-* Collector degradation: a collector session driven with an adapter whose tick channel throws still produces
-  a valid `SamplerData` with `ticks = 0` and no `metrics.tps` (doc 11 asserts the same on the bench).
+| Check | Result |
+|---|---|
+| stock `SeGameAdapter` + `new DotSparkSession(...)` | throws `NotImplementedException: KnownSources requires the Space Engineers hook ...` — the reason §5 exists |
+| the same adapter behind `SeChannelAdapter` | session constructs and `Start()` succeeds |
+| CPU-burning run (cap 2 windows, prune 1 s) | samples rose `7651 → 8606` across a snapshot, `RetainedWindowCount` stayed under the cap, `NodeCount` plateaued (`~800–1000`) instead of growing |
+| `TakeSnapshot()` while collecting | wrote a 119–130 KiB `.sparkprofile`; collection continued afterwards (samples kept rising) |
+| the snapshot as the viewer sees it | 4 threads, 817 frames, 1 window, `timeWindowStatistics` present for every id in `timeWindows` (0 missing) |
+| provenance | all eight `dotspark.channel.*` keys present: `extraMetadata = available`, the seven stubbed members `unavailable: NotImplementedException: ...` naming their hook |
+| stub contract | every stubbed member throws `NotImplementedException` naming `SeProfilerTargets`; `TickCompleted` throws on both `add` and `remove` |
 
-Manual smoke (documented, not automated here): load the plugin in the launcher on Windows → plugin appears in
-the list with version `Title`/`Version` → panel renders → Start/Stop writes a `.sparkprofile` that opens in
-the viewer → `ticks: unavailable` is shown instead of a fabricated tick count.
+Still manual (needs Windows + the launcher):
+
+* `dotspark.json` is written with the §6 defaults and a reload applies to the next session start;
+* the ring survives an hour of play without the node count growing (`Ring` stays flat, retained windows ≤ cap);
+* `StartProfiler` → `StopProfilerAndExport` writes a `.sparkprofile` that opens in the viewer, and the background
+  ring resumes after it;
+* the profile's `extra_platform_metadata` shows the `dotspark.channel.*` entries above, i.e. `ticks: unavailable`
+  is a stated fact rather than a fabricated zero.

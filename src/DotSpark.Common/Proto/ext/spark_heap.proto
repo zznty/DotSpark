@@ -1,7 +1,7 @@
 // Wire-compatible re-declaration of the spark heap messages (see spark.proto header for provenance).
 syntax = "proto3";
 
-package dotspark;
+package dotspark.ext;
 
 import "spark.proto";
 

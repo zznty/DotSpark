@@ -11,17 +11,12 @@ using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 
 namespace DotSpark.Collection;
 
-/// <summary>
-/// EventPipe session over the diagnostics IPC. Providers: the CLR sample profiler (CPU samples with
-/// managed stacks), the runtime provider (GC start/stop/heap stats, JIT + loader events used both for
-/// metadata and for the managed method table) and the System.Runtime counter provider.
-///
-/// Sample profiler events (`ThreadSample`) carry only the sample kind: .NET 10 delivers no
-/// `ThreadStackWalk` events at all, so frames come from the EventPipe stack blocks attached to the
-/// sample, reachable only through the TraceLog stack cache (`ev.CallStack()`); the walk is leaf-first.
-/// A sample's weight is the measured delta since that thread's previous sample, with the configured
-/// interval used for the first one.
-/// </summary>
+/// <summary>EventPipe session over the diagnostics IPC: the CLR sample profiler, the runtime provider (GC/JIT/loader
+/// metadata) and the System.Runtime counters.</summary>
+/// <remarks>Sample profiler events (`ThreadSample`) carry only the sample kind: .NET 10 delivers no `ThreadStackWalk`
+/// events at all, so frames come from the EventPipe stack blocks attached to the sample, reachable only through the
+/// TraceLog stack cache (`ev.CallStack()`), and the walk is leaf-first. A sample's weight is the measured delta since
+/// that thread's previous sample, with the configured interval used for the first.</remarks>
 public sealed class EventPipeCollector : IDisposable
 {
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(5);
@@ -35,6 +30,7 @@ public sealed class EventPipeCollector : IDisposable
     private EventPipeSession? _session;
     private Task? _reader;
     private long _startUnixMs;
+    private long _suspendEeStartUnixMs;
     private int _lastSampledThread;
     private long _lastSampleUnixMs;
 
@@ -76,8 +72,7 @@ public sealed class EventPipeCollector : IDisposable
                 new Dictionary<string, string> { ["EventCounterIntervalSec"] = "10" })
         };
 
-        // RequestStackwalk must be explicit: the legacy overload passes false, and without it .NET 10
-        // emits ThreadSample events with no stack blocks at all.
+        // RequestStackwalk must be explicit: the legacy overload passes false and yields stack-less ThreadSample events.
         _session = _client.StartEventPipeSession(new EventPipeSessionConfiguration(
             providers,
             circularBufferSizeMB: 256,
@@ -125,6 +120,8 @@ public sealed class EventPipeCollector : IDisposable
 
             log.Clr.GCStart += OnGcStart;
             log.Clr.GCStop += OnGcStop;
+            log.Clr.GCSuspendEEStart += OnGcSuspendEeStart;
+            log.Clr.GCRestartEEStop += OnGcRestartEeStop;
             log.Clr.GCHeapStats += OnGcHeapStats;
             log.Clr.MethodLoadVerbose += OnMethodLoad;
             log.Clr.MethodDCStartVerboseV2 += OnMethodLoad;
@@ -180,8 +177,8 @@ public sealed class EventPipeCollector : IDisposable
         Emit(tid, unixMs, frames);
     }
 
-    /// <summary>TraceLog already resolved rundown/JIT ranges into names; the resolver chain covers
-    /// what it leaves as a bare address (native frames, dynamic code).</summary>
+    /// <summary>TraceLog already resolved rundown/JIT ranges into names; the resolver chain covers what it
+    /// leaves as a bare address (native frames, dynamic code).</summary>
     private Frame? FrameFor(TraceCodeAddress address)
     {
         var full = address.FullMethodName;
@@ -264,6 +261,22 @@ public sealed class EventPipeCollector : IDisposable
     }
 
     private void OnGcStop(GCEndTraceData data) => _context.GcStop(data.TimeStampRelativeMSec);
+
+    /// <summary>The band is the mutator-stopped window (suspend-start → resume-complete), not total GC work: a background GC keeps the app running.</summary>
+    private void OnGcSuspendEeStart(GCSuspendEETraceData data) => _suspendEeStartUnixMs = ToUnixMs(data);
+
+    private void OnGcRestartEeStop(GCNoUserDataTraceData data)
+    {
+        if (_suspendEeStartUnixMs == 0)
+        {
+            return;
+        }
+
+        _context.Timeline.AddBand(_suspendEeStartUnixMs, ToUnixMs(data), "gc_pause", Game.PhaseKind.ProfilerEvent);
+        _suspendEeStartUnixMs = 0;
+    }
+
+    private long ToUnixMs(TraceEvent data) => _startUnixMs + (long)data.TimeStampRelativeMSec;
 
     private void OnGcHeapStats(GCHeapStatsTraceData data)
     {

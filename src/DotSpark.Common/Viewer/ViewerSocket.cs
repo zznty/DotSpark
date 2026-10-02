@@ -4,13 +4,9 @@ using Google.Protobuf;
 
 namespace DotSpark.Viewer;
 
-/// <summary>
-/// Server side of the spark viewer socket. The viewer (spark-viewer/src/viewer/common/ws) expects:
-/// text frames carrying base64 of <c>RawPacket{version=1, signature, message}</c> with the payload
-/// signed by RSASSA-PKCS1-v1_5/SHA-256 over the channel public key it received out of band (inside the
-/// uploaded SamplerData's SocketChannelInfo), and it answers ClientPing/ClientConnect with signatures
-/// of its own that we verify against its public key once trusted.
-/// </summary>
+/// <summary>Server side of the spark viewer socket. The viewer (spark-viewer/src/viewer/common/ws) expects text frames carrying
+/// base64 of <c>RawPacket{version=1, signature, message}</c> signed RSASSA-PKCS1-v1_5/SHA-256 over the channel public key from the
+/// SamplerData SocketChannelInfo; it answers ClientPing/ClientConnect with signatures we verify once trusted.</summary>
 public sealed class ViewerSocket : IAsyncDisposable
 {
     public const int ProtocolVersion = 1;

@@ -2,13 +2,9 @@ using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotSpark.Collection;
 
-/// <summary>
-/// Perf map bootstrap. Since .NET 8 a tool can ask the runtime for perf map data on demand over the
-/// diagnostics IPC (<c>Microsoft-DotNETCore-PerfMap</c>), which avoids requiring
-/// <c>DOTNET_PerfMapEnabled</c> on the target. <c>PerfMapType.All</c> is deliberate: the runtime does
-/// not log R2R/precompiled methods to the perfmap file, only to the jitdump, so asking for the perfmap
-/// alone loses every framework frame.
-/// </summary>
+/// <summary>Asks the runtime for perf map data on demand over the diagnostics IPC, so the target needs no
+/// <c>DOTNET_PerfMapEnabled</c>. <c>PerfMapType.All</c> is deliberate: R2R/precompiled methods only reach the
+/// jitdump, so the perfmap alone loses every framework frame.</summary>
 public static class PerfMapBootstrap
 {
     public static string PathFor(int pid) => $"/tmp/perf-{pid}.map";

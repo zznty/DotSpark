@@ -1,9 +1,10 @@
 // Wire-compatible re-declaration of the spark sampler messages (see spark.proto header for provenance).
 syntax = "proto3";
 
-package dotspark;
+package dotspark.ext;
 
 import "spark.proto";
+import "dotspark_timeline.proto";
 
 option csharp_namespace = "DotSpark.Spark.Proto";
 
@@ -16,6 +17,9 @@ message SamplerData {
   repeated int32 time_windows = 6;
   map<int32, WindowStatistics> time_window_statistics = 7;
   SocketChannelInfo channel_info = 8;
+
+  // DotSpark extension: absent in an upstream-compatible payload, ignored by an upstream viewer.
+  TickTimeline tick_timeline = 9;
 }
 
 message SamplerMetadata {

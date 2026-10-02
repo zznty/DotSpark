@@ -2,9 +2,7 @@ using System.Globalization;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>Symbols written by the CoreCLR JIT into <c>/tmp/perf-{pid}.map</c> (one line per compiled
-/// method: <c>hex-start hex-size name</c>). The file is append-only, so <see cref="Refresh"/>
-/// re-reads it and publishes a new sorted table.</summary>
+/// <summary>Symbols the CoreCLR JIT appends to <c>/tmp/perf-{pid}.map</c> (lines: <c>hex-start hex-size name</c>); <see cref="Refresh"/> re-reads and republishes a sorted table.</summary>
 public sealed class PerfMapResolver : ISymbolResolver
 {
     private readonly string _path;
@@ -113,10 +111,7 @@ public sealed class PerfMapResolver : ISymbolResolver
         return true;
     }
 
-    /// <summary>Parses <c>[Assembly] Ns.Type::Method(sig)</c>, tolerating the return-type prefix
-    /// <c>GetFullMethodInfo</c> renders (<c>void [pmtest] Program::Main(string[])</c>) and the
-    /// <c>[Tier]</c> suffix written when PerfMapShowOptimizationTiers is enabled
-    /// (<c>...[OptimizedTier1OSR]</c>).</summary>
+    /// <summary>Parses <c>[Assembly] Ns.Type::Method(sig)</c>, tolerating GetFullMethodInfo's return-type prefix and the <c>[Tier]</c> suffix (PerfMapShowOptimizationTiers).</summary>
     private static bool TryParseManaged(
         string symbol,
         out string module,
@@ -137,9 +132,7 @@ public sealed class PerfMapResolver : ISymbolResolver
         var head = text[..sep];
         var tail = text[(sep + 2)..];
 
-        // the assembly tag is the last bracket group in the declaring-type part that stands alone as a
-        // token: preceded by whitespace (or the start of the symbol) and followed by the type name.
-        // Generic arguments of the type attach to their name (`List`1[System.Int32]`) and never qualify.
+        // the assembly tag is the last standalone bracket group; generic arguments attach to their type name and never qualify
         int search = head.Length - 1;
         int open = -1, close = -1;
         while (search >= 0)
@@ -193,8 +186,7 @@ public sealed class PerfMapResolver : ISymbolResolver
         return methodName.Length > 0;
     }
 
-    /// <summary>Drops a trailing rejit/optimization marker such as <c>[OptimizedTier1OSR]</c>,
-    /// <c>[QuickJitted]</c> or <c>[PreJit-cold]</c>.</summary>
+    /// <summary>Drops a trailing rejit/optimization marker such as <c>[OptimizedTier1OSR]</c> or <c>[QuickJitted]</c>.</summary>
     private static ReadOnlySpan<char> StripTierSuffix(ReadOnlySpan<char> text)
     {
         if (text.Length < 3 || text[^1] != ']')

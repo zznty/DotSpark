@@ -2,11 +2,8 @@ using System.Text.RegularExpressions;
 
 namespace DotSpark.Sampling;
 
-/// <summary>
-/// Thread grouping compatible with spark's semantics: BY_POOL merges a trailing numeric suffix
-/// (`^(.*?)[-# ]+(?:\d+|\(#?\d+\))$`) and appends the distinct-thread count to the label, AS_ONE folds
-/// everything into "root", BY_NAME keeps the raw name.
-/// </summary>
+/// <summary>Thread grouping compatible with spark: BY_POOL strips a trailing numeric suffix and appends the
+/// distinct-thread count, AS_ONE folds everything into "root", BY_NAME keeps the raw name.</summary>
 public sealed partial class ThreadGrouper
 {
     private readonly Dictionary<string, string> _groupByThread = [];

@@ -10,7 +10,7 @@ artefact (the upstream protos, the viewer's decoding rules, the benchmark's mani
 | Purpose | Command |
 |---|---|
 | Unit + fidelity tests | `dotnet test test/DotSpark.Tests -c Release` |
-| Proto drift against upstream | `SPARK_UPSTREAM_PROTO_DIR=/tmp/spark/spark-common/src/main/proto/spark dotnet test test/DotSpark.Tests -c Release --filter Category=ProtoFidelity` |
+| Whole suite | `dotnet test test/DotSpark.Tests -c Release` (55 tests, see §10) |
 | Benchmark, self-profile | `dotnet run --project src/DotSpark.Bench -c Release -- --ticks 1200 --self-profile --out artifacts` |
 | Benchmark, attach path | `dotnet run --project src/DotSpark.Bench -c Release -- --ticks 100000 --hold` + `dotnet run --project src/DotSpark.Cli -c Release -- collect --duration 30 --pid <bench-pid>` |
 | End-to-end artifact assertions | `dotnet test test/DotSpark.Tests -c Release --filter Category=EndToEnd` (runs the bench itself via `Process`) |
@@ -117,15 +117,15 @@ REJECTED=2), 3 `settings`, 4 `last_payload_id`; `Settings`: 1 `statistics_interv
 `name`, 2 `version`, 3 `author`, 4 `description`, 5 `builtin`. `SocketChannelInfo`: 1 `channel_id` (string),
 2 `public_key` (bytes).
 
-### 1.2 Upstream text comparison (when the upstream tree is present)
+### 1.2 Upstream text comparison — **not implemented**
 
-`SPARK_UPSTREAM_PROTO_DIR` pointing at `/tmp/spark/spark-common/src/main/proto/spark` enables a second test:
-read `spark.proto`, `spark_heap.proto`, `spark_sampler.proto`, `spark_ws.proto` from both trees, strip
-comments, `package`, `option`, `import`, `reserved` lines and whitespace, and compare the remaining
-`message`/`enum` bodies field-by-field. The repo's copies must reduce to the upstream bodies exactly; the only
-permitted differences are the header comment, `package dotspark`, `option csharp_namespace`, `import` paths
-and the `reserved` lines that the repo re-declares as comments. When the variable is unset the test is
-`Assert.Inconclusive`.
+No test reads the upstream tree and there is no `SPARK_UPSTREAM_PROTO_DIR` switch; this is the one gap in the
+field-number guard. What is enforced today is the descriptor table in §1.1
+(`SparkFormatTests.FieldNumbersMatchUpstreamWireContract`), which pins every message/field number the exporter
+touches to the values transcribed from upstream (54 assertions). The cheap addition, if a second opinion is
+wanted, is a test that parses `Proto/*.proto` text into `(message, field, number, type)` triples and compares
+them to that table — the table is the contract and must never be regenerated from our own `.proto` files (that
+would make the guard circular).
 
 ## 2. Protobuf round-trip
 
@@ -297,30 +297,40 @@ server's signatures with the SPKI key from `BuildChannelInfo()`, and drives ping
 
 | Test | Assertion |
 |---|---|
-| `GcDumpReportParse` | a captured transcript parses to the same `(type, instances, bytes)` triples; the summary rows (`GC Heap bytes`, `GC Heap objects`, optional `Total references`) are skipped; rows with a `[module]` suffix strip it; `count` blank → 0; generic names with spaces survive |
-| `ClrMdHistogram` | a child process allocates a known number of `__HeapProbe` instances and 1000 distinct `string`s; a ClrMD attach on the child yields counts ≥ those numbers and the types appear with non-zero size. The test never walks **its own** process (a suspended self-walk can deadlock the test host) — [unverified] whether `DataTarget.AttachToProcess(Environment.ProcessId, suspend: true)` is safe; assume not |
-| `HeapEntriesRanked` | `BuildHeap` output: `order = 1..n`, sizes strictly non-increasing, sum of sizes equals the fixture total |
-| `HealthWindowsComplete` | for a live `SampleModel` with N windows, `HealthData.time_window_statistics` has exactly the N ids of the corresponding `SamplerData.time_windows`, with identical `ticks`/`duration` |
-| `HealthSynthesisedWindow` | with an empty model, exactly one window entry exists, `duration == 60000`, `ticks == 0`, unmeasured metrics `-1` |
-| `MetricsDeltaEncoding` | `MetricSeriesStore.Snapshot()` for 3 samples at `t, t+10_000, t+25_000` yields `StartTimestampMs = t`, `Deltas = [0, 10000, 15000]`, values in order; a backdated sample clamps its delta to 0 rather than throwing |
+| `SparkFormatTests.HeapAndHealthArtifactsCarryMetadataAndEntries` | `BuildHeap` entries are ranked `order = 1..n` with the given counts/sizes/types; `HeapMetadata`/`HealthMetadata` carry `platform_metadata` (with `spark_data_version = 2`) and both re-parse through the generated parser |
+| `SparkFormatTests.SamplerExportPreservesTreeWindowsAndViewerInvariants` | window maps agree with `time_windows`; every id has statistics with `duration > 0` |
+
+Verified outside the unit suite (throwaway parsers; artifacts under `artifacts/ipc/`): `dotspark-ipc heap --gcdump`
+produced 263 entries / 989 695 instances / 65 520 944 bytes, and a second run matched `dotnet-gcdump report`'s
+`GC Heap bytes` **bit-for-bit**; `heap --pid` (ClrMD live attach) produced 190 ranked entries whose top entries
+(System.Byte[], System.String, probe type) match the target's allocation pattern; `heap --dump` produced 245
+entries from a core dump.
+
+Not covered: no unit test parses a `.gcdump` or walks a live heap. A ClrMD walk of the test host's own heap is
+deliberately avoided (`suspend: true` on self can deadlock), so any future test must spawn a child process.
 
 ## 8. Benchmark end-to-end
 
-`test/DotSpark.Tests/EndToEnd/BenchRunTests.cs` launches `DotSpark.Bench --self-profile --ticks 1200
---out <temp>` (and the `--stall`, `--gc-pressure high` and `long` variants), waits for exit code 0, and then
-asserts doc 08 §8 A1–A10 plus V1–V14 on the produced artifacts. It also asserts:
+`DotSpark.Bench` **is** the harness: it asserts its own invariants in-process and exits non-zero when they fail,
+so the evidence is the printed run summary rather than a separate test project (`BenchRunTests.cs`, `run.json`,
+`--seed` and `--self-profile` never existed; the bench's real flags are design/08 §5).
 
-* `bench` exit code `0`, and the process printed its `run.json` path;
-* the profile's `metadata.interval == 4000`, `metadata.platform_metadata.type == APPLICATION`,
-  `metadata.platform_metadata.name == "DotSpark.Bench"`;
-* `metadata.sources` contains the bench's `SourceEntry` (keys lowercased — V13);
-* `metadata.server_configurations` contains the `--config` pairs passed;
-* for the `stall` variant: at least one tick in `metrics.tick_duration` has `max >= 300`, and the number of
-  stalled ticks in `run.json` equals `floor(ticksExecuted / stallEvery)`;
-* for the `gc-heavy` variant: `metrics.memory_usage_heap` has ≥ 2 samples and at least one sample whose
-  `used` decreased between consecutive samples (a GC happened);
-* determinism: two runs with the same `--seed` and the same `ticksRequested` produce the same
-  `run.json.ticksExecuted` and the same window id count.
+Asserted on every `--collect` run: exit 0 only if samples > 1000, managed methods > 100, the written
+`.sparkprofile` re-parses as `SamplerData` with non-empty `time_windows` and a statistics entry for every id, and
+(for the stall scenario) the maximum tick duration is within 15% of `--stall-ms`.
+
+Background/ring mode (design/08 §10, R1–R5) adds per-snapshot assertions: parseable `SamplerData`,
+`0 < retained windows <= cap`, sample count strictly increasing between snapshots, node count not strictly
+increasing once rotation is observed, and ticks > 0 in the newest window.
+
+Recorded evidence (raw output in the design/08 acceptance table and this session's log):
+
+| Run | Result |
+|---|---|
+| `--ticks 600 --collect` | 466 201 samples, 4 399 managed methods, 283 535-byte profile; `ticks 306 + 294 = 600`; `tps 20.10`; max tick = the 300.8 ms stall |
+| `--ticks 400 --background --retain 60 --snapshot-every 5` | 4 snapshots; samples 47 254 → 124 456 → 211 299 → 292 034 (strictly increasing: snapshots do not interrupt collection) |
+| `--background --retain 2 --snapshot-every 45 --duration 200` | retained windows exactly 2 throughout; nodes 2629 → 1205 → 1271 → 1029 → 839 (eviction working); newest window ticks 93 |
+| CLI attach, `--retain 2 --snapshot-every 30 --duration 170` | retained ≤ 2 windows; nodes 657 → 1251 → 1264 → 646 → 655 (drop at eviction); 2 978 719 samples, 1.3 % dropped |
 
 ## 9. Not covered here
 
@@ -331,3 +341,21 @@ asserts doc 08 §8 A1–A10 plus V1–V14 on the produced artifacts. It also ass
 | EventPipe session providers/keywords/buffer sizes, in-process counter mapping | `design/01-collection.md` |
 | Viewer round-trip through bytebin, RSA trust store persistence, SparkViewer end-to-end in a browser | `design/06-live-viewer-protocol.md` |
 | SE in-game smoke test (Windows, manual) | `design/09-se-integration.md` §10 |
+
+## 10. Test inventory (what actually exists)
+
+`dotnet test test/DotSpark.Tests -c Release` — **68 tests**, 0 warnings (warnings are errors). This table is the
+map from subsystem to suite, and it is the list to extend.
+
+| Suite | Covers |
+|---|---|
+| `SparkFormatTests` | field-number/wire contract for every message the exporters touch (the enforced part of §1), sampler tree↔window invariants (§3.3, §4), heap/health metadata, thread grouping, tick filter |
+| `ViewerProtocolTests` | RSA key/signature round-trip, `RawPacket` framing exactly as `SocketClient.ts` decodes it, `ViewerSocket` state machine (untrusted → pending → accepted, ping echo, sampler-update push), tampered-signature rejection, trust-store persistence (§5) |
+| `Symbolication/*` | perfmap parsing including tier suffixes, ELF dynsym against a real `.so`, module map, managed table, chain ordering and fallback |
+| `SidecarBundleTests` | profiler identity (GUID, library name), RID mapping, bundled-library discovery under `runtimes/<rid>/native/`, missing-path and dead-pid attach failures |
+| `RingBufferTests` | exact-N retention, leaf/thread eviction when a window leaves the ring, export after pruning (windows, statistics, surviving time), `RetainedWindowCount` bound |
+| `CompatSchemaTests` | the frozen compat schema vs the extended one: identical field numbers for every shared field (incl. nested types), extension appended only, upstream-visible bytes are a prefix, known projection byte-identical (design/12 §3) |
+| `TimelineModelTests` | pulse attribution to the tick **period** vs the measured **body**, per-tick bands vs timestamped pauses (no double counting), `idle_ms` partition, union dedupe across sources, residual + violation reporting, nesting counted once, padding for late-discovered series, retention, flow percentiles (design/12 §0–§1) |
+
+Deliberately not unit-tested (verified by hand, evidence recorded in the subsystem doc): live EventPipe collection,
+live ClrMD heap walks, the real bytebin/bytesocks round trip, and the SE plugin (needs Windows + the launcher).

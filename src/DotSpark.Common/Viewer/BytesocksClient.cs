@@ -6,13 +6,8 @@ using System.Text.Unicode;
 
 namespace DotSpark.Viewer;
 
-/// <summary>
-/// bytesocks client. Channels are created with <c>GET /create</c> (key in the Location header and in
-/// the JSON body); messages are forwarded verbatim to every other socket in the channel (no echo to
-/// the sender), and the server re-sends the raw payload bytes, so frame type must not be trusted:
-/// payloads are always treated as base64 ASCII text (spark's protocol), whatever WebSocket frame type
-/// carries them.
-/// </summary>
+/// <summary>bytesocks client. Channels come from <c>GET /create</c>; messages are forwarded verbatim to every other socket
+/// (no echo). Frame type is not trustworthy: the server re-sends raw payload bytes, so payloads are always base64 ASCII text.</summary>
 public interface IViewerTransport : IAsyncDisposable
 {
     string ChannelId { get; }

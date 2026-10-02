@@ -4,16 +4,10 @@ using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Lists the .NET processes that publish a diagnostics endpoint (the same enumeration the diagnostics
-/// tooling uses, so it works without ptrace).
-///
-/// The client enumerates candidate pids from the diagnostic sockets and then reads
-/// <c>/proc/&lt;pid&gt;/environ</c> for each; a process that exits in that window makes the whole
-/// enumeration throw <see cref="IOException"/>. The list is therefore retried (entries are yielded
-/// incrementally, so a retry completes the part the failed pass never reached) and a residual failure
-/// degrades to a warning instead of a crash.
-/// </summary>
+/// <summary>Lists the .NET processes that publish a diagnostics endpoint (no ptrace needed). The client reads
+/// <c>/proc/&lt;pid&gt;/environ</c> for every candidate pid and does not tolerate a process exiting in that
+/// window, which aborts the enumeration; the list is therefore retried (entries are yielded incrementally) and
+/// a residual failure degrades to a warning.</summary>
 internal static class ListCommand
 {
     public static int Run(string[] args)
@@ -39,10 +33,8 @@ internal static class ListCommand
 
         if (degradation is not null || pids.Count == 0)
         {
-            // The client reads /proc/<pid>/environ for every live pid and does not tolerate the
-            // "No such process" a dying process raises, which aborts the whole list; a lingering
-            // zombie (unreadable environ, still present in /proc) makes that permanent. The sockets
-            // are the same source of truth, minus the per-process TMPDIR mapping.
+            // A dying process raises "No such process" out of that environ read and aborts the whole list; a
+            // lingering zombie makes it permanent. The sockets are the same source of truth, minus TMPDIR mapping.
             foreach (var pid in ScanSockets())
             {
                 pids.Add(pid);

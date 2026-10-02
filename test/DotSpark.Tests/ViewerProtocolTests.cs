@@ -85,7 +85,6 @@ public class ViewerProtocolTests
         await socket.SendStatisticsAsync(new PlatformStatistics(), new SystemStatistics(), null);
         Assert.IsNotNull(transport.LastPacket().ServerUpdateStatistics);
 
-        // an untrusted client's ping is still answered, but its payload must never be dispatched
         transport.Inject(Signed(clientKey: null, new PacketWrapper { ClientPing = new ClientPing { Data = 9 } }));
         Assert.AreEqual(9, transport.LastPacket().ServerPong.Data);
     }

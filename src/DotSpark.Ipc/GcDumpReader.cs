@@ -3,19 +3,11 @@ using System.Xml.Linq;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Reads a <c>.gcdump</c> produced by <c>dotnet-gcdump collect</c>. The file is PerfView's
-/// <c>Graphs.MemoryGraph</c> FastSerialization stream, which ClrMD's <c>LoadDump</c> does not accept
-/// (it handles minidump/ELF-core/Mach-O-core only), and the format's reader is not a published API.
-/// The only exact reader that exists is the one inside the <c>dotnet-gcdump</c> tool, so it is loaded
-/// and driven through reflection: <c>GCHeapDump</c> deserialises the stream and
-/// <c>MemoryGraph.HistogramByTypeXml</c> emits the summed per-type size and count.
-///
-/// The graph splits every type into size buckets above 1 KiB (<c>Foo (Bytes &gt; 1M)</c>), so bucket
-/// names are folded back onto the bare type name; that is what makes the totals match the graph's own
-/// <c>TotalSize</c> exactly, unlike the tool's <c>report</c> output, which prints the nominal
-/// first-instance size per bucket.
-/// </summary>
+/// <summary>Reads a <c>.gcdump</c> produced by <c>dotnet-gcdump collect</c>: a PerfView
+/// <c>Graphs.MemoryGraph</c> FastSerialization stream, which ClrMD's <c>LoadDump</c> does not accept and whose
+/// reader is not a published API. The only exact reader is inside the <c>dotnet-gcdump</c> tool, so it is loaded
+/// by reflection: <c>GCHeapDump</c> deserialises the stream and <c>MemoryGraph.HistogramByTypeXml</c> emits the
+/// summed per-type size and count (the graph's own <c>TotalSize</c>, unlike the tool's <c>report</c> output).</summary>
 internal static class GcDumpReader
 {
     public const string Source = "gcdump";
@@ -141,7 +133,7 @@ internal static class GcDumpReader
         return builder.Build(ClrMdHeap.MaxEntries);
     }
 
-    /// <summary>Folds the size-bucket suffixes the graph reader adds for objects above 1 KiB.</summary>
+    /// <summary>The graph splits a type into size buckets above 1 KiB (<c>Foo (Bytes &gt; 1M)</c>), folded back onto the bare name.</summary>
     private static string BareTypeName(string name)
     {
         const string marker = " (Bytes > ";

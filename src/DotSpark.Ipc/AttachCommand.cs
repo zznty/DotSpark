@@ -2,12 +2,10 @@ using DotSpark.Game;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Profiles an already-running process over the diagnostics IPC. Nothing is loaded into the target:
-/// the CLR sample profiler, the GC/JIT/loader events and the runtime counters all arrive through the
-/// EventPipe session that <see cref="DotSparkSession"/> opens, so the only requirement is that the
-/// current user owns the target and that its runtime publishes a diagnostics endpoint.
-/// </summary>
+/// <summary>Profiles an already-running process over the diagnostics IPC: nothing is loaded into the target,
+/// the sample profiler, GC/JIT/loader events and counters all arrive through the <see cref="DotSparkSession"/>
+/// EventPipe session, and the current user must own the target (its runtime must publish a diagnostics
+/// endpoint).</summary>
 internal static class AttachCommand
 {
     private const double DefaultDurationSeconds = 30;
@@ -162,11 +160,7 @@ internal static class AttachCommand
         return Program.ExitOk;
     }
 
-    /// <summary>
-    /// Prints the attach error without a stack trace (the diagnostics client nests the real cause) and
-    /// returns the attach-failed exit code. Linux live attach additionally names the ptrace knob that
-    /// gates reading another process' memory.
-    /// </summary>
+    /// <summary>Prints the flattened attach error (no stack trace), returns the attach-failed exit code, and adds Linux's ptrace hint on a permission denial.</summary>
     internal static int AttachFailure(string what, Exception ex)
     {
         Console.Error.WriteLine($"{what}: {Flatten(ex)}");

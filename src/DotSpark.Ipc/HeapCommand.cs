@@ -6,11 +6,7 @@ using Google.Protobuf;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Produces a spark <c>.sparkheap</c> (HeapData protobuf) from a live process, a <c>.gcdump</c> or a
-/// core/minidump. The histogram is ranked before it reaches <c>BuildHeap</c> because that builder
-/// assigns <c>order</c> from stream position.
-/// </summary>
+/// <summary>Produces a spark <c>.sparkheap</c> (HeapData protobuf) from a live process, a <c>.gcdump</c> or a core/minidump.</summary>
 internal static class HeapCommand
 {
     public static int Run(string[] args)

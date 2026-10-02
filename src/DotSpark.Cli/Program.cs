@@ -25,16 +25,27 @@ dotspark — spark-compatible profiler for .NET
   dotspark collect [--duration <seconds>] [--out <dir>] [--live] [--auto-trust] [--pid <pid>]
                    [--interval <micros>] [--grouping by-pool|by-name|as-one]
                    [--only-ticks-over <ms>] [--comment <text>] [--no-perfmap] [--no-counters]
-                   [--profiler <path-to-DotSparkProfiler.so>]
+                   [--profiler <path-to-DotSparkProfiler.so>] [--no-sidecar] [--sidecar-log <path>]
+                   [--background] [--retain <windows>] [--snapshot-every <seconds>]
+                   [--timeline-ticks <n>]
 
 Self-profiling writes <out>/dotspark-<timestamp>.sparkprofile (raw SamplerData protobuf) and
 <out>/dotspark-<timestamp>.sparkhealth. Drop the profile on https://spark.lucko.me or serve it from a
 bytebin-compatible store; --live prints a viewer URL backed by a bytesocks channel.
 
---profiler connects to a DotSparkProfiler sidecar that is already loaded in this process (set
-CORECLR_ENABLE_PROFILING=1, CORECLR_PROFILER={cf01371d-f5b9-4800-8e8c-c2a42425ec4c} and
-CORECLR_PROFILER_PATH=<published .so> before starting it) and folds its GC/JIT counters into the
-exported metadata.
+The NativeAOT profiler sidecar is bundled next to the assemblies (runtimes/<rid>/native/) and attached
+to the target through the CLR attach API on every run; set --no-sidecar to disable it, or --profiler
+<path> to point at a different copy. The sidecar adds GC reasons and JIT method data to the export; a
+failed attach is recorded as dotspark.sidecar.error in the profile metadata and never fails the run.
+A profiler attaches once per process: when the target already carries it, pass --sidecar-log <path> to
+reuse the log from the earlier attachment.
+
+--background keeps the ring buffer rolling (spark-style): --retain sets the history in 60s windows
+(default 60 = one hour) and --snapshot-every writes profiles without interrupting collection, so the
+retained past can be inspected while the run continues.
+
+--sidecar-log also sets the log destination explicitly (absolute paths are recommended: the path is
+resolved by the target process).
 """);
 
 static async Task<int> CollectAsync(string[] args)
@@ -43,13 +54,13 @@ static async Task<int> CollectAsync(string[] args)
     var sidecarPath = System.Environment.GetEnvironmentVariable("DOTSPARK_PROFILER");
     if (!string.IsNullOrEmpty(sidecarPath))
     {
-        options.ProfilerPath = sidecarPath;
-        options.EnableProfilerSidecar = true;
+        options.SidecarLibraryPath = sidecarPath;
     }
 
     var duration = TimeSpan.FromSeconds(30);
     var live = false;
     var autoTrust = false;
+    var snapshotEvery = 0.0;
 
     for (var i = 0; i < args.Length; i++)
     {
@@ -144,8 +155,45 @@ static async Task<int> CollectAsync(string[] args)
                     return 2;
                 }
 
-                options.ProfilerPath = profilerPath;
-                options.EnableProfilerSidecar = true;
+                options.SidecarLibraryPath = profilerPath;
+                break;
+            case "--no-sidecar":
+                options.EnableProfilerSidecar = false;
+                break;
+            case "--background":
+                options.Background = true;
+                break;
+            case "--timeline-ticks":
+                if (!TryInt(args, ref i, out var timelineTicks))
+                {
+                    return 2;
+                }
+
+                options.TimelineTicks = timelineTicks;
+                break;
+            case "--retain":
+                if (!TryInt(args, ref i, out var windows))
+                {
+                    return 2;
+                }
+
+                options.BackgroundWindows = windows;
+                break;
+            case "--snapshot-every":
+                if (!TryDouble(args, ref i, out var snapshotSeconds))
+                {
+                    return 2;
+                }
+
+                snapshotEvery = snapshotSeconds;
+                break;
+            case "--sidecar-log":
+                if (!TryString(args, ref i, out var sidecarLog))
+                {
+                    return 2;
+                }
+
+                options.SidecarLogPath = sidecarLog;
                 break;
             default:
                 Console.Error.WriteLine($"unknown option: {args[i]}");
@@ -179,12 +227,21 @@ static async Task<int> CollectAsync(string[] args)
     }
 
     var deadline = DateTime.UtcNow + duration;
+    var nextSnapshot = snapshotEvery > 0 ? DateTime.UtcNow + TimeSpan.FromSeconds(snapshotEvery) : DateTime.MaxValue;
     while (DateTime.UtcNow < deadline)
     {
         await Task.Delay(1000);
         if (live)
         {
             await session.PublishLiveAsync();
+        }
+
+        if (DateTime.UtcNow >= nextSnapshot)
+        {
+            var snapshot = session.TakeSnapshot();
+            var ring = session.Ring;
+            Console.WriteLine($"snapshot: {snapshot} (retained {ring.Windows} windows, {ring.Nodes} nodes, {ring.Samples} samples)");
+            nextSnapshot = DateTime.UtcNow + TimeSpan.FromSeconds(snapshotEvery);
         }
     }
 
@@ -197,6 +254,13 @@ static async Task<int> CollectAsync(string[] args)
     Console.WriteLine($"gc records   : {session.Context.GcRecords.Count} (pause {session.Context.TotalPauseMs} ms)");
     Console.WriteLine($"managed mthds: {session.Context.ManagedMethods.Count}");
     Console.WriteLine($"heap         : {environment.HeapUsedBytes / 1024 / 1024} MiB");
+    Console.WriteLine($"ring         : {session.Ring.Windows} windows retained (cap {options.BackgroundWindows}), {session.Ring.Nodes} nodes");
+
+    var timeline = session.Context.Timeline;
+    if (timeline.HasData)
+    {
+        Console.WriteLine($"timeline     : {timeline.TickCount} ticks, worst residual {timeline.WorstResidualMs:F3} ms, {timeline.ViolationCount} violations (tolerance {timeline.ToleranceMs:F3} ms)");
+    }
     Console.WriteLine($"profile      : {sampler} ({new FileInfo(sampler).Length / 1024} KiB)");
     Console.WriteLine($"health       : {health} ({new FileInfo(health).Length / 1024} KiB)");
     Console.WriteLine("open the profile at https://spark.lucko.me (drag & drop) or upload it to a bytebin host");

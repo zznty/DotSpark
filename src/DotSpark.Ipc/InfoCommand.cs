@@ -4,11 +4,8 @@ using Microsoft.Diagnostics.Runtime;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Runtime facts for a live process, read through ClrMD. Attaching suspends the target for the walk
-/// (that is what makes the module/type enumeration consistent), so this is an explicit command and not
-/// a side effect of anything else.
-/// </summary>
+/// <summary>Runtime facts for a live process, read through ClrMD. Attaching suspends the target (that is what
+/// makes the module/type enumeration consistent), so this is an explicit command and never a side effect.</summary>
 internal static class InfoCommand
 {
     public static int Run(string[] args)

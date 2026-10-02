@@ -61,6 +61,10 @@ flowchart LR
   B --> SH[".sparkhealth (HealthData)"]
   B --> SHH[".sparkheap (HeapData)"]
   B --> LIVE["LiveSession: bytebin POST + bytesocks WS (RSA-signed packets)"]
+  PH["IPhaseTimelineSource: per-tick phase stopwatches (bench / SE Harmony ReJIT)"] --> TL["TickTimelineModel: phases + gc_pause/ee_suspend bands, residual validation"]
+  EP -->|"GCSuspendEEStart -> GCRestartEEStop"| TL
+  SIDE -->|"suspend/resume log lines (SidecarLogTailer)"| TL
+  TL --> B
 ```
 
 ## Key decisions
@@ -101,4 +105,4 @@ flowchart LR
 
 `design/01` collection · `02` profiler sidecar · `03` IPC executor · `04` symbolication ·
 `05` spark format fidelity · `06` live viewer protocol · `07` heap and health · `08` benchmark harness ·
-`09` SE integration · `11` verification.
+`09` SE integration · `11` verification · `12` tick timeline (the DotSpark format extension).

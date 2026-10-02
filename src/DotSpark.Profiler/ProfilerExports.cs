@@ -3,10 +3,8 @@ using System.Runtime.InteropServices.Marshalling;
 
 namespace DotSpark.Profiler;
 
-/// <summary>
-/// The module's only non-profiler export. Returns a CCW for the singleton control; the CCW and the
-/// managed control it wraps are rooted in statics so neither is collected for the process lifetime.
-/// </summary>
+/// <summary>The module's only non-profiler export: a CCW for the singleton control. The CCW and the managed
+/// control it wraps are rooted in statics, so neither is collected for the process lifetime.</summary>
 internal static class ProfilerExports
 {
     public const string GetControlEntryPoint = "DotSparkProfiler_GetControl";

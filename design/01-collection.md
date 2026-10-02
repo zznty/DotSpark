@@ -225,7 +225,7 @@ The `CORECLR_*`/`DOTNET_*` prefix duality is documented in `dotnet/docs:docs/cor
 
 ### 4.4 DotSpark-owned sidecar configuration
 
-`DOTSPARK_PROFILER` (`=1`) and `DOTSPARK_PROFILER_RING=/path/dotspark-{pid}.ring` — read by the sidecar at `Initialize`; see design/02 §7. For attach, the ring path is carried in `AttachProfiler`'s `additionalData` and read from `InitializeForAttach(int, ReadOnlySpan<byte> clientData)`.
+`DOTSPARK_PROFILER_LOG` (log destination) read by the sidecar at `Initialize`; for attach the same value is carried as the `AttachProfiler` `additionalData` and read from `InitializeForAttach(int, ReadOnlySpan<byte> clientData)` (see design/02 §3). Attach is the default path: the library is bundled by `DotSpark.Common` under `runtimes/<rid>/native/` and loaded by `Collection/SidecarAttach` unless the target already carries it.
 
 ### 4.5 Bounded phases
 
@@ -415,6 +415,45 @@ There is no generic collector registry: `DotSparkSession` (`Api/DotSparkSession.
 | `IGameAdapter` (C10) | `adapter.TickCompleted += OnTick` | unsubscribe | adapter may throw `NotSupportedException` (`DotSpark.Se`) |
 
 `Start()` order is: perfmap → sidecar → subscribe ticks → EventPipe → set model bounds. `Stop()` order is: unsubscribe ticks → `EventPipeCollector.Stop()` → counters → final `GcPoller.Poll()` → finalize window statistics → perfmap disable → sidecar capture. Nothing is restarted; a failed channel is recorded in `extra_platform_metadata` and stays off (I1).
+
+### Tick timeline bands (see design/12)
+
+- The paused window is a **band**, not a component: `EventPipeCollector` turns
+  `GCSuspendEEStart`→`GCRestartEEStop` into a `gc_pause` band, and `SidecarLogTailer` turns the sidecar's
+  `suspend-started`→`resume-finished` pairs into `gc_pause`/`ee_suspend` bands (reason-tagged, so a debugger
+  suspension is not blamed on GC). Both are unioned per tick, so the same pause reported twice counts once.
+- Bands are attributed to the tick **period** (wall since the previous tick end), while the instrumentation
+  residual is computed against the tick **body** (`frame_ms`); `idle_ms` closes the period partition.
+
+### Ring buffer and retention (background profiler)
+
+- `SampleModel` **is** the ring: it retains `HistoryWindows` windows of 60 s (`DotSparkOptions.BackgroundWindows`,
+  default 60 = one hour, matching spark's 60 x 60 s background history). The rule is exact-N: pruning keeps the
+  newest window plus `HistoryWindows - 1` preceding ones (`cutoff = newest - HistoryWindows + 1`), so
+  `RetainedWindowCount <= BackgroundWindows` holds at all times.
+- Window ids are `(unixMs + jitter) / 60000`; node `times` arrays are dense and indexed by `windowId - baseWindow`.
+  Every prune shifts those arrays left and shrinks the window budget, so an export after pruning costs the same as
+  one before it.
+- Pruning evicts, bottom-up: nodes with zero retained time and no children (inclusive times mean an empty parent
+  implies empty children), threads whose roots are all evicted, and `WindowStatistics` older than the cutoff.
+  **Leaves must never allocate a child map**: an empty-but-present map reads as "has children" and makes every leaf
+  unevictable, which turns a long background run into an unbounded leak.
+- Who prunes: a game host prunes on `TickCompleted`; hosts without ticks rely on the session prune timer
+  (`DotSparkOptions.PruneIntervalSeconds`, default 60). `DotSparkSession.Ring` exposes
+  `(Windows, Nodes, Samples)` so a host can watch the bound stay flat.
+- Every export prunes first (`Stop` and `TakeSnapshot` call `PruneAt(now)`): the timer only bounds memory *between*
+  exports, so between two ticks a window boundary can pass and an export would otherwise report `cap + 1` windows
+  (measured: cap 3, export showed 4 before this rule was added).
+- Dropped samples are not an error path: a drop is a sample whose stack was unreachable (`ev.CallStack()` null) or had
+  no resolvable frame. On a native-bound process that ratio can exceed 90% (measured 1.9M dropped / 55k kept while
+  profiling a mostly-idle host), while a compute-bound target sits near 12% (bench runs). `dotspark.droppedSamples`
+  is the honest denominator to check before reading a profile as "no CPU in managed code".
+- Snapshotting: `DotSparkSession.TakeSnapshot(path?)` exports the retained history **without stopping collection**
+  (it refreshes the bounds to *now*), which is the spark background workflow (keep rolling, export on demand);
+  `Stop()` is the finalizing export. Exports carry `dotspark.retainedWindows`, `dotspark.ringWindows`,
+  `dotspark.nodes` and, for snapshots, `dotspark.snapshotAgeMs`.
+- Measured with `--retain 2`: retained windows never exceeded 2 and the node count plateaued instead of growing
+  (see design/08 for the rotation scenario command).
 
 `CollectionContext` (`Collection/CollectionContext.cs`) is the shared write target: `Options`, `Model` (`SampleModel`), `Resolvers` (`SymbolResolverChain`), `ManagedMethods` (`ManagedMethodTable`), `TickFilter`, `Pid`/`IsSelf`, `ThreadNames` (`ThreadNameMap`), `Series` (`MetricSeriesStore`), the running counters (`SampleCount`, `DroppedSamples`, `GcCounts[3]`, `GenerationSizes[5]`, `HeapSizeBytes`, `GcCommittedBytes`, `PromotedBytes`, `PinnedObjects`, `AllocatedBytes`, `TotalPauseMs`, `CpuProcessPercent`, `WorkingSetBytes`), and `GcRecords` (list of `GcRecord(int Generation, string Reason, double StartRelativeMs, double DurationMs, bool Completed)`).
 

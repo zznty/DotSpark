@@ -51,10 +51,8 @@ internal sealed class TickReport
     }
 }
 
-/// <summary>
-/// Fixed-tick game loop and the world it simulates. The loop owns a dedicated thread; every value
-/// observed by the collector is published through <see cref="BenchModule"/>.
-/// </summary>
+/// <summary>Fixed-tick game loop and its world; the loop owns a dedicated thread and everything the
+/// collector observes is published through <see cref="BenchModule"/>.</summary>
 internal sealed class Server : IDisposable
 {
     private const float WorldSize = 256f;
@@ -68,6 +66,7 @@ internal sealed class Server : IDisposable
     private readonly List<int> _dirty;
     private readonly CancellationTokenSource _cts = new();
     private Task[] _workers = [];
+    private PhaseSpans _spans;
     private double _sink;
     private int _disposed;
 
@@ -125,12 +124,14 @@ internal sealed class Server : IDisposable
             var next = start;
             while (tick < maxTicks && Stopwatch.GetTimestamp() < deadlineTs)
             {
-                var t0 = Stopwatch.GetTimestamp();
-                Workload(tick);
-                var t1 = Stopwatch.GetTimestamp();
+                _spans.TickStart = Stopwatch.GetTimestamp();
+                Workload(tick, ref _spans);
+                _spans.TickEnd = Stopwatch.GetTimestamp();
                 tick++;
 
-                var duration = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
+                var endUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var sample = TickPhaseTimeline.Create(tick, endUnixMs, in _spans);
+                var duration = sample.FrameMs;
                 TicksExecuted = tick;
                 TotalTickMs += duration;
                 if (duration > MaxTickMs)
@@ -144,7 +145,7 @@ internal sealed class Server : IDisposable
                     Console.WriteLine($"  tick {tick,6}: {duration,8:F1} ms");
                 }
 
-                _module.PublishTick(tick, duration, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                _module.PublishTick(tick, duration, endUnixMs, in sample);
                 _module.PublishWorld(WorldSnapshot(tick));
 
                 if (budgetTicks == 0)
@@ -186,20 +187,25 @@ internal sealed class Server : IDisposable
         }
     }
 
-    private void Workload(long tick)
+    private void Workload(long tick, ref PhaseSpans spans)
     {
         var number = tick + 1;
 
+        spans.UpdateStart = Stopwatch.GetTimestamp();
+
+        spans.PhysicsStart = Stopwatch.GetTimestamp();
+        var dt = _options.Tps > 0 ? 1f / _options.Tps : 1f / 20f;
+        IntegrateRange(0, _entities.Length, dt);
+        BuildCells();
+        var collisions = ResolveCollisions();
+        spans.PhysicsEnd = Stopwatch.GetTimestamp();
+
+        spans.ScriptsStart = Stopwatch.GetTimestamp();
         if (_options.StallEvery > 0 && number % _options.StallEvery == 0)
         {
             Stall();
             StalledTicks++;
         }
-
-        var dt = _options.Tps > 0 ? 1f / _options.Tps : 1f / 20f;
-        IntegrateRange(0, _entities.Length, dt);
-        BuildCells();
-        var collisions = ResolveCollisions();
 
         if (_entities.Length > 0 && _entityIndex.TryGetValue((int)(number % _entities.Length), out var probe))
         {
@@ -232,11 +238,24 @@ internal sealed class Server : IDisposable
         }
 
         ApplyGcPressure(number);
+        spans.ScriptsEnd = Stopwatch.GetTimestamp();
 
+        spans.NetworkStart = Stopwatch.GetTimestamp();
         if (number % 25 == 0)
         {
-            Jobs.Burst(Math.Max(4, Environment.ProcessorCount * 2), 400);
+            var tasks = Jobs.StartBurst(Math.Max(4, Environment.ProcessorCount * 2), 400);
+            spans.WaitStart = Stopwatch.GetTimestamp();
+            Jobs.BurstWaitAll(tasks);
+            spans.WaitEnd = Stopwatch.GetTimestamp();
         }
+        else
+        {
+            spans.WaitStart = spans.NetworkStart;
+            spans.WaitEnd = spans.NetworkStart;
+        }
+
+        spans.NetworkEnd = Stopwatch.GetTimestamp();
+        spans.UpdateEnd = Stopwatch.GetTimestamp();
     }
 
     private void IntegrateRange(int lo, int hi, float dt)
@@ -348,7 +367,7 @@ internal sealed class Server : IDisposable
         }
     }
 
-    /// <summary>Burns <c>StallMs</c> of CPU inside a deep recursive chain (no sleeps), so the profiler gets a distinct hot subtree.</summary>
+    /// <summary>Burns <c>StallMs</c> of CPU inside a deep recursive chain (no sleeps) so the profiler gets a distinct hot subtree.</summary>
     private void Stall()
     {
         var budget = (long)(_options.StallMs / 1000.0 * Stopwatch.Frequency);

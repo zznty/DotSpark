@@ -4,7 +4,6 @@ using DotSpark.Spark.Proto;
 
 namespace DotSpark.Spark;
 
-/// <summary>Everything the export builders can read at export time. Filled by the collectors.</summary>
 public sealed class SparkEnvironment
 {
     public string PlatformName { get; set; } = "DotSpark";
@@ -25,13 +24,13 @@ public sealed class SparkEnvironment
 
     public long UptimeSeconds { get; set; }
 
-    public double CpuProcessLast1m { get; set; }
+    public double CpuProcessLast1m { get; set; } = -1;
 
-    public double CpuProcessLast15m { get; set; }
+    public double CpuProcessLast15m { get; set; } = -1;
 
-    public double CpuSystemLast1m { get; set; }
+    public double CpuSystemLast1m { get; set; } = -1;
 
-    public double CpuSystemLast15m { get; set; }
+    public double CpuSystemLast15m { get; set; } = -1;
 
     public int CpuThreads { get; set; } = Environment.ProcessorCount;
 
@@ -59,7 +58,6 @@ public sealed class SparkEnvironment
 
     public IReadOnlyDictionary<string, string> ExtraMetadata { get; set; } = new Dictionary<string, string>();
 
-    /// <summary>GC collection counts and accumulated pause time, per generation index (0..2).</summary>
     public long[] GcCounts { get; set; } = new long[3];
 
     public double[] GcTotalMs { get; set; } = new double[3];
@@ -73,14 +71,31 @@ public sealed class SparkEnvironment
 
     public int PlayerCount { get; set; }
 
-    public double Tps { get; set; } = -1;
+    public double TpsLast1M { get; set; } = -1;
 
-    public double Mspt { get; set; } = -1;
+    public double TpsLast5M { get; set; } = -1;
+
+    public double TpsLast15M { get; set; } = -1;
+
+    /// <summary>Pooled tick-duration rollups over the last 1/5 windows the viewer's MSPT widget reads; null when no ticks.</summary>
+    public RollingAverage? MsptLast1M { get; set; }
+
+    public RollingAverage? MsptLast5M { get; set; }
+
+    public double GameTargetTps { get; set; }
+
+    public double GameMaxIdealMspt { get; set; }
+
+    /// <summary>Bytes used/total on the volume we write to; the viewer's disk widget dereferences this unconditionally, so it is always emitted (zeros = probe failed).</summary>
+    public long DiskUsedBytes { get; set; }
+
+    public long DiskTotalBytes { get; set; }
 
     public MetricSeriesStore? Series { get; set; }
 
     public static SparkEnvironment From(IGameAdapter adapter, DotSparkOptions options)
     {
+        var (diskUsed, diskTotal) = ProbeDisk();
         var environment = new SparkEnvironment
         {
             PlatformName = adapter.Name,
@@ -94,9 +109,25 @@ public sealed class SparkEnvironment
             ServerConfigurations = adapter.ServerConfigurations,
             ExtraMetadata = adapter.ExtraMetadata,
             PlayerCount = adapter.PlayerCount,
-            World = adapter.PollWorldInfo()
+            World = adapter.PollWorldInfo(),
+            DiskUsedBytes = diskUsed,
+            DiskTotalBytes = diskTotal
         };
         return environment;
+    }
+
+    private static (long Used, long Total) ProbeDisk()
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(".")) ?? "/";
+            var drive = new DriveInfo(root);
+            return (drive.TotalSize - drive.AvailableFreeSpace, drive.TotalSize);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            return (0, 0);
+        }
     }
 }
 
@@ -144,13 +175,13 @@ public static class SparkMetadataBuilders
                 ModelName = environment.CpuModel,
                 ProcessUsage = new SystemStatistics.Types.Cpu.Types.Usage
                 {
-                    Last1M = environment.CpuProcessLast1m,
-                    Last15M = environment.CpuProcessLast15m
+                    Last1M = Math.Max(0, environment.CpuProcessLast1m),
+                    Last15M = Math.Max(0, environment.CpuProcessLast15m)
                 },
                 SystemUsage = new SystemStatistics.Types.Cpu.Types.Usage
                 {
-                    Last1M = environment.CpuSystemLast1m,
-                    Last15M = environment.CpuSystemLast15m
+                    Last1M = Math.Max(0, environment.CpuSystemLast1m),
+                    Last15M = Math.Max(0, environment.CpuSystemLast15m)
                 }
             },
             Memory = new SystemStatistics.Types.Memory
@@ -165,6 +196,11 @@ public static class SparkMetadataBuilders
                     Used = environment.SwapUsedBytes,
                     Total = environment.SwapTotalBytes
                 }
+            },
+            Disk = new SystemStatistics.Types.Disk
+            {
+                Used = environment.DiskUsedBytes,
+                Total = environment.DiskTotalBytes
             },
             Os = new SystemStatistics.Types.Os
             {
@@ -200,6 +236,15 @@ public static class SparkMetadataBuilders
         return stats;
     }
 
+    private static RollingAverageValues BuildRolling(RollingAverage average) => new()
+    {
+        Mean = average.Mean,
+        Max = average.Max,
+        Min = average.Min,
+        Median = average.Median,
+        Percentile95 = average.Percentile95
+    };
+
     public static PlatformStatistics BuildPlatformStatistics(SparkEnvironment environment)
     {
         var stats = new PlatformStatistics
@@ -220,19 +265,31 @@ public static class SparkMetadataBuilders
                     Committed = environment.NonHeapUsedBytes,
                     Max = -1
                 }
-            },
-            Tps = new PlatformStatistics.Types.Tps
-            {
-                Last1M = environment.Tps,
-                Last5M = environment.Tps,
-                Last15M = environment.Tps,
-                GameTargetTps = 20
-            },
-            Mspt = new PlatformStatistics.Types.Mspt
-            {
-                GameMaxIdealMspt = 50
             }
         };
+
+        // tps/mspt are emitted only from real window measurements: the TPS widget renders the 1m/5m/15m scalars and
+        // the MSPT widget dereferences mspt.last5M, so a partially filled message is worse than an absent one (design/05)
+        if (environment.TpsLast1M >= 0)
+        {
+            stats.Tps = new PlatformStatistics.Types.Tps
+            {
+                Last1M = environment.TpsLast1M,
+                Last5M = environment.TpsLast5M >= 0 ? environment.TpsLast5M : environment.TpsLast1M,
+                Last15M = environment.TpsLast15M >= 0 ? environment.TpsLast15M : environment.TpsLast1M,
+                GameTargetTps = (int)Math.Round(environment.GameTargetTps)
+            };
+        }
+
+        if (environment.MsptLast5M is { } mspt)
+        {
+            stats.Mspt = new PlatformStatistics.Types.Mspt
+            {
+                Last1M = BuildRolling(environment.MsptLast1M ?? mspt),
+                Last5M = BuildRolling(mspt),
+                GameMaxIdealMspt = (int)Math.Round(environment.GameMaxIdealMspt)
+            };
+        }
 
         string[] poolNames = ["Gen0", "Gen1", "Gen2", "LOH", "POH"];
         for (var i = 0; i < environment.GenerationSizes.Length; i++)

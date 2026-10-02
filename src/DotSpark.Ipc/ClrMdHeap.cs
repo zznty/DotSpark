@@ -3,12 +3,10 @@ using Microsoft.Diagnostics.Runtime;
 
 namespace DotSpark.Ipc;
 
-/// <summary>
-/// Heap histograms from ClrMD: a live process (<c>AttachToProcess</c>, which reads the target's memory
-/// through ptrace on Linux and pauses it for the walk) or an offline dump (<c>LoadDump</c>, minidump /
-/// ELF core / Mach-O core). Objects are grouped by <see cref="ClrType"/> identity while walking and
-/// only materialised as names at the end, so two modules defining the same name cannot collide mid-walk.
-/// </summary>
+/// <summary>Heap histograms from ClrMD, of a live process (<c>AttachToProcess</c>, which pauses the target) or
+/// an offline dump (<c>LoadDump</c>: minidump / ELF core / Mach-O core). Objects are grouped by
+/// <see cref="ClrType"/> identity while walking and only materialised as names at the end, so same-named types
+/// cannot collide mid-walk.</summary>
 internal static class ClrMdHeap
 {
     public const int MaxEntries = 10_000;
@@ -74,8 +72,7 @@ internal static class ClrMdHeap
         }
     }
 
-    /// <summary>ClrMD's sentinel when the runtime version could not be read from the image (common on
-    /// Linux, where the ELF file version is unavailable).</summary>
+    /// <summary>ClrMD's sentinel when the runtime version could not be read from the image (common on Linux).</summary>
     private static readonly Version UnknownRuntimeVersion = new(42, 42, 42, 42424);
 
     internal static ClrRuntime OpenRuntime(DataTarget target, string label)
@@ -97,10 +94,7 @@ internal static class ClrMdHeap
         }
     }
 
-    /// <summary>
-    /// Runtime version for display/artifacts. When ClrMD cannot read it, the shared framework
-    /// directory that holds the runtime module names it (<c>.../Microsoft.NETCore.App/10.0.0/libcoreclr.so</c>).
-    /// </summary>
+    /// <summary>Runtime version for storage/display; falls back to the shared framework directory name (<c>.../Microsoft.NETCore.App/10.0.0/libcoreclr.so</c>) when ClrMD cannot read it.</summary>
     internal static string DescribeRuntimeVersion(ClrRuntime runtime)
     {
         var clr = runtime.ClrInfo;
@@ -127,9 +121,8 @@ internal static class ClrMdHeap
         using (runtime)
         {
             var heap = runtime.Heap;
-            // CanWalkHeap mirrors SOS's GC-state gate: false means the dump/attachment was taken while
-            // the runtime was mutating the heap. SOS needs -ignoreGCState to read such a dump; refusing
-            // would reject data that is usually complete, so walk it and flag the result instead.
+            // CanWalkHeap == false mirrors SOS's GC-state gate (the heap was being mutated): SOS needs
+            // -ignoreGCState for the same data, so walk it and flag the result instead of refusing.
             var perType = new Dictionary<ClrType, (long Count, long Bytes)>();
             foreach (var obj in heap.EnumerateObjects())
             {

@@ -4,7 +4,7 @@
 // kept identical so diffs against upstream stay reviewable. Never renumber or reuse a field.
 syntax = "proto3";
 
-package dotspark;
+package dotspark.ext;
 
 option csharp_namespace = "DotSpark.Spark.Proto";
 

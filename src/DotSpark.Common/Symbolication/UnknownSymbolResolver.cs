@@ -1,7 +1,6 @@
 namespace DotSpark.Symbolication;
 
-/// <summary>Terminal resolver: always succeeds with an address-shaped placeholder so callers never
-/// have to special-case a failed lookup.</summary>
+/// <summary>Terminal resolver: always succeeds with an address-shaped placeholder so callers never special-case a failed lookup.</summary>
 public sealed class UnknownSymbolResolver : ISymbolResolver
 {
     public string Name => "unknown";

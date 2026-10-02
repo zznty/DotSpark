@@ -4,15 +4,14 @@ using DotSpark.Game;
 
 namespace DotSpark.Bench;
 
-/// <summary>
-/// The bench's game integration module: every value the collector reads comes from here, published
-/// by the tick thread and read without locks (single writer, value-typed snapshots).
-/// </summary>
+/// <summary>The bench's game integration module: every value the collector reads is published by the tick
+/// thread and read without locks (single writer, value-typed snapshots).</summary>
 internal sealed class BenchModule : IGameAdapter
 {
     private readonly SourceEntry[] _sources;
     private readonly Dictionary<string, string> _config;
     private readonly Dictionary<string, string> _metadata;
+    private readonly TickPhaseTimeline _timeline = new();
     private long _tick;
     private long _lastDurationBits;
     private WorldInfo _world;
@@ -35,7 +34,7 @@ internal sealed class BenchModule : IGameAdapter
         };
         _metadata = new Dictionary<string, string>
         {
-            ["scenario"] = options.Collect ? "self-profile" : "target",
+            ["scenario"] = options.Background ? "background" : options.Collect ? "self-profile" : "target",
             ["ticks"] = options.TicksSet ? options.Ticks.ToString(CultureInfo.InvariantCulture) : "unbounded",
             ["durationSeconds"] = options.DurationSet ? options.DurationSeconds.ToString(CultureInfo.InvariantCulture) : "default",
             ["tps"] = options.Tps.ToString(CultureInfo.InvariantCulture),
@@ -69,11 +68,23 @@ internal sealed class BenchModule : IGameAdapter
 
     public IReadOnlyDictionary<string, string> ExtraMetadata => _metadata;
 
-    internal void PublishTick(long tick, double durationMs, long endUnixMs)
+    public IPhaseTimelineSource PhaseTimeline => _timeline;
+
+    internal TickPhaseTimeline Timeline => _timeline;
+
+    internal void PublishTick(long tick, double durationMs, long endUnixMs, in TickPhaseSample sample)
     {
+        if (sample.Tick != tick || sample.EndUnixMs != endUnixMs || !sample.FrameMs.Equals(durationMs))
+        {
+            throw new InvalidOperationException(
+                $"tick {tick}: phase sample (tick {sample.Tick}, end {sample.EndUnixMs}, frame {sample.FrameMs:F3} ms) " +
+                $"does not match its tick record (tick {tick}, end {endUnixMs}, duration {durationMs:F3} ms)");
+        }
+
         Interlocked.Exchange(ref _tick, tick);
         Interlocked.Exchange(ref _lastDurationBits, BitConverter.DoubleToInt64Bits(durationMs));
         TickCompleted?.Invoke(new TickRecord(tick, durationMs, endUnixMs));
+        _timeline.Publish(sample);
     }
 
     internal void PublishWorld(WorldInfo info) => _world = info;

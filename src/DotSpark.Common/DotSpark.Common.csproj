@@ -16,11 +16,56 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Protobuf Include="Proto/*.proto" ProtoRoot="Proto" GrpcServices="None" />
+    <!-- Two schema sets: Proto/compat is the frozen upstream-equivalent contract (never edited), Proto/ext is our
+       extended contract (package dotspark.ext -> DotSpark.Spark.Proto). The compat set exists as the mechanical
+       proof that our payloads stay readable by the original spark viewer: tests parse ext payloads with it. -->
+    <Protobuf Include="Proto/compat/*.proto" ProtoRoot="Proto/compat" GrpcServices="None" />
+    <Protobuf Include="Proto/ext/*.proto" ProtoRoot="Proto/ext" GrpcServices="None" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="../DotSpark.Profiler.Abstractions/DotSpark.Profiler.Abstractions.csproj" />
+  </ItemGroup>
+
+  <!-- Bundle the NativeAOT profiler sidecar so DotSpark.Common can attach it at runtime.
+       Publishing is incremental (source glob inputs vs the published library) and never fatal:
+       a machine without the AOT toolchain still builds, and SidecarAttach.Locate reports the miss. -->
+  <PropertyGroup>
+    <!-- The *portable* runtime identifier, not the SDK's own: a distro SDK reports a flavoured rid (Arch
+         reports arch-x64 while its runtime reports linux-x64), and no runtime pack exists for a flavoured rid,
+         so NativeAOT cannot publish one. The portable rid resolves to the packs that do exist, and it is the
+         layout SidecarAttach looks in. Override DotSparkSidecarRid to ship a different target. -->
+    <DotSparkSidecarRid Condition="'$(DotSparkSidecarRid)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</DotSparkSidecarRid>
+    <DotSparkSidecarName Condition="'$(DotSparkSidecarName)' == '' AND $([MSBuild]::IsOSPlatform('Windows'))">DotSparkProfiler.dll</DotSparkSidecarName>
+    <DotSparkSidecarName Condition="'$(DotSparkSidecarName)' == '' AND $([MSBuild]::IsOSPlatform('OSX'))">DotSparkProfiler.dylib</DotSparkSidecarName>
+    <DotSparkSidecarName Condition="'$(DotSparkSidecarName)' == ''">DotSparkProfiler.so</DotSparkSidecarName>
+    <DotSparkSidecarOutDir>$(MSBuildThisFileDirectory)../DotSpark.Profiler/bin/$(Configuration)/$(TargetFramework)/$(DotSparkSidecarRid)/publish</DotSparkSidecarOutDir>
+    <DotSparkSidecarBinary>$(DotSparkSidecarOutDir)/$(DotSparkSidecarName)</DotSparkSidecarBinary>
+    <DotSparkBuildSidecar Condition="'$(DotSparkBuildSidecar)' == ''">true</DotSparkBuildSidecar>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <DotSparkSidecarSource Include="$(MSBuildThisFileDirectory)../DotSpark.Profiler/**/*.cs" />
+    <DotSparkSidecarSource Include="$(MSBuildThisFileDirectory)../DotSpark.Profiler.Abstractions/**/*.cs" />
+    <DotSparkSidecarSource Include="$(MSBuildThisFileDirectory)../DotSpark.Profiler/DotSpark.Profiler.csproj" />
+  </ItemGroup>
+
+  <Target Name="BuildDotSparkSidecar"
+          BeforeTargets="AssignTargetPaths"
+          Condition="'$(DotSparkBuildSidecar)' == 'true' AND '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(DotSparkSidecarSource)"
+          Outputs="$(DotSparkSidecarBinary)">
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; publish &quot;$(MSBuildThisFileDirectory)../DotSpark.Profiler/DotSpark.Profiler.csproj&quot; -c $(Configuration) -r $(DotSparkSidecarRid) -v quiet --nologo"
+          ContinueOnError="WarnAndContinue" />
+  </Target>
+
+  <ItemGroup Condition="Exists('$(DotSparkSidecarBinary)')">
+    <None Include="$(DotSparkSidecarBinary)">
+      <Link>runtimes/$(DotSparkSidecarRid)/native/$(DotSparkSidecarName)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Pack>true</Pack>
+      <PackagePath>runtimes/$(DotSparkSidecarRid)/native/</PackagePath>
+    </None>
   </ItemGroup>
 
 </Project>

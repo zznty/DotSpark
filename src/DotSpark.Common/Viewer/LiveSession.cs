@@ -2,11 +2,8 @@ using DotSpark.Spark.Proto;
 
 namespace DotSpark.Viewer;
 
-/// <summary>
-/// Live viewer session: owns the bytesocks channel, the bytebin uploads and the socket, and mirrors
-/// spark's flow (upload a payload that embeds the channel info, hand the viewer a URL, re-upload on
-/// every refresh and notify the client with the new payload id).
-/// </summary>
+/// <summary>Live viewer session: owns the bytesocks channel, bytebin uploads and the socket, mirroring spark's flow
+/// (upload a payload embedding the channel info, hand the viewer a URL, re-upload and notify on each refresh).</summary>
 public sealed class LiveSession : IAsyncDisposable
 {
     private readonly DotSparkOptions _options;
@@ -29,8 +26,7 @@ public sealed class LiveSession : IAsyncDisposable
 
     public string ViewerUrl { get; set; } = string.Empty;
 
-    /// <summary>Trusts every client that connects without operator approval. Convenient on a trusted
-    /// network; the trust store still records the key.</summary>
+    /// <summary>Trusts every connecting client without operator approval; the trust store still records the key.</summary>
     public bool AutoTrust
     {
         get => _autoTrust;

@@ -4,12 +4,8 @@ using Google.Protobuf;
 
 namespace DotSpark.Viewer;
 
-/// <summary>
-/// bytebin client (lucko/bytebin). spark POSTs the gzipped protobuf with
-/// <c>Content-Encoding: gzip</c> and takes the key from the <c>Location</c> header; the viewer then
-/// GETs <c>{bytebinUrl}/{key}</c> and hands the bytes straight to the generated parser, so the stored
-/// representation must stay identical to what spark stores.
-/// </summary>
+/// <summary>bytebin client (lucko/bytebin): POSTs the gzipped protobuf with <c>Content-Encoding: gzip</c>, key from the
+/// <c>Location</c> header; the viewer GETs <c>{bytebinUrl}/{key}</c> and parses the bytes directly, so the stored payload must stay what spark stores.</summary>
 public sealed class BytebinClient : IDisposable
 {
     private readonly HttpClient _http;

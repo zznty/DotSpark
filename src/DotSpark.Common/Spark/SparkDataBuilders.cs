@@ -22,12 +22,18 @@ public static class SparkDataBuilders
 {
     private const double MicrosToMillis = 1.0 / 1000.0;
 
-    public static SamplerData BuildSampler(SampleModel model, SparkEnvironment environment, SparkExportOptions options)
+    public static SamplerData BuildSampler(SampleModel model, SparkEnvironment environment, SparkExportOptions options, TickTimeline? timeline = null)
     {
         var data = new SamplerData
         {
             Metadata = BuildSamplerMetadata(model, environment, options)
         };
+
+        // DotSpark extension (field 9): absent unless the host measured phases, so upstream viewers see an ordinary payload
+        if (timeline is not null)
+        {
+            data.TickTimeline = timeline;
+        }
 
         if (options.ChannelInfo is not null)
         {
@@ -116,8 +122,7 @@ public static class SparkDataBuilders
             MethodName = node.Frame.MethodName
         };
 
-        // the viewer renders these behind a JS truthiness test, so an unknown line must stay absent
-        // rather than -1 (spark omits the field too)
+        // the viewer truthiness-tests these, so an unknown line stays absent rather than -1 (spark omits it too)
         if (node.Frame.MethodDesc is { Length: > 0 } description)
         {
             proto.MethodDesc = description;
@@ -227,8 +232,9 @@ public static class SparkDataBuilders
     private static WindowStatistics BuildWindowStatistics(WindowStatisticsSnapshot stats) => new()
     {
         Ticks = stats.Ticks,
-        CpuProcess = stats.CpuProcess,
-        CpuSystem = stats.CpuSystem,
+        // -1 means "no CPU sample"; the wire cannot say that and a negative percentage is worse than zero, so clamp at the boundary
+        CpuProcess = Math.Max(0, stats.CpuProcess),
+        CpuSystem = Math.Max(0, stats.CpuSystem),
         Tps = stats.Tps,
         MsptMedian = stats.MsptMedian,
         MsptMax = stats.MsptMax,
@@ -309,17 +315,19 @@ public static class SparkDataBuilders
             data.ChannelInfo = channelInfo;
         }
 
-        // every window the profile covered gets an entry so the health view has a continuous timeline,
-        // even when the host reports no game ticks
+        // every covered window gets an entry so the health view has a continuous timeline, even without ticks
         foreach (var window in model.SnapshotWindows(out _))
         {
             var stats = model.GetOrAddWindowStatistics(window);
-            if (stats.CpuProcess == 0)
+            if (stats.CpuProcess < 0)
             {
                 stats.CpuProcess = environment.CpuProcessLast1m;
             }
 
-            stats.CpuSystem = stats.CpuSystem == 0 ? environment.CpuSystemLast1m : stats.CpuSystem;
+            if (stats.CpuSystem < 0)
+            {
+                stats.CpuSystem = environment.CpuSystemLast1m;
+            }
             data.TimeWindowStatistics[window] = BuildWindowStatistics(stats);
         }
 

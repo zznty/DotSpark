@@ -3,7 +3,7 @@
 // the channel public key, base64-encodes RawPacket as a text frame, and speaks version 1.
 syntax = "proto3";
 
-package dotspark;
+package dotspark.ext;
 
 import "spark.proto";
 

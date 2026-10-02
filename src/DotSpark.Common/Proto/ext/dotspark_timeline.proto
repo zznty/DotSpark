@@ -1,0 +1,55 @@
+// DotSpark extensions to the spark wire format. Nothing here is read by spark.lucko.me: every message is
+// referenced only through fields appended to the existing messages (highest field numbers), so an upstream
+// viewer parses our payloads and ignores the additions. The frozen upstream-equivalent contract lives in
+// Proto/compat/ and must never gain these fields.
+syntax = "proto3";
+
+package dotspark.ext;
+
+option csharp_namespace = "DotSpark.Spark.Proto";
+
+enum PhaseKindPb {
+  PHASE_INSTRUMENTED = 0;
+  PHASE_PROFILER_EVENT = 1;
+  PHASE_UNACCOUNTED = 2;
+  PHASE_PARALLEL_WAIT = 3;
+}
+
+// Per-tick stacked breakdown of a game tick: wall-clock series aligned to a tick index, plus the residual
+// the producer could not account for. Series may nest (series_parents) so a viewer can stack or overlay.
+message TickTimeline {
+  int64 start_timestamp_ms = 1;
+  repeated uint32 tick_deltas_ms = 2;
+  repeated double frame_ms = 3;
+  repeated string series_names = 4;
+  repeated PhaseKindPb series_kinds = 5;
+  repeated string series_parents = 6;
+  repeated uint32 series_offsets = 7; // length series+1; values[series_offsets[i] .. series_offsets[i+1]) are series i's ticks
+  repeated double values = 8;
+  repeated double residual_ms = 9;
+  double residual_tolerance_ms = 10;
+  double worst_residual_ms = 11;
+  repeated uint32 residual_violation_ticks = 12;
+  TickFlow flow = 13;
+
+  // Wall time inside the tick's period (tick_deltas_ms) that is neither the measured tick body nor a pause:
+  // work + pauses + idle == period, so a viewer can stack a bar that sums to the tick period.
+  repeated double idle_ms = 14;
+}
+
+// Higher-level distribution of the same phases over the whole capture: the "flowchart of a tick" the
+// timeline is stacked from. Totals are inclusive (a child's time is inside its parent's).
+message TickFlow {
+  repeated FlowNode nodes = 1;
+
+  message FlowNode {
+    string name = 1;
+    string parent = 2;
+    PhaseKindPb kind = 3;
+    int64 total_us = 4;
+    int64 p50_us = 5;
+    int64 p95_us = 6;
+    int32 ticks = 7;
+    string source = 8; // instrumented | profiler_event | derived
+  }
+}

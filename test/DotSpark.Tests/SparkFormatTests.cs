@@ -11,9 +11,7 @@ namespace DotSpark.Tests;
 [TestClass]
 public class SparkFormatTests
 {
-    // The wire contract with the viewer is the field numbers (names are not transmitted). Values come
-    // from lucko/spark's spark-common/src/main/proto/spark/*.proto; this table is the guard that
-    // nobody renumbers a field while editing Proto/*.proto.
+    // the wire contract is the field numbers (names are not transmitted), pinned to lucko/spark's spark-common protos
     [TestMethod]
     public void FieldNumbersMatchUpstreamWireContract()
     {
@@ -90,7 +88,7 @@ public class SparkFormatTests
     [TestMethod]
     public void ViewerVersionGateIsSatisfiedByTheExportedDataVersion()
     {
-        // the viewer's stale proto names field 7 "sparkVersion" and gates on `>= 2`
+        // the viewer gates on spark_data_version >= 2
         (string Name, int Actual, int Expected)[] table = [("platform.spark_data_version", PlatformMetadata.SparkDataVersionFieldNumber, 7)];
         foreach (var (name, actual, expected) in table)
         {
@@ -99,6 +97,42 @@ public class SparkFormatTests
 
         var platform = SparkMetadataBuilders.BuildPlatform(new SparkEnvironment());
         Assert.AreEqual(2, platform.SparkDataVersion);
+    }
+
+    [TestMethod]
+    public void SamplerExportSatisfiesTheWidgetInputContract()
+    {
+        var model = BuildModel();
+        var environment = new SparkEnvironment { PlatformName = "test", ServerName = "srv" };
+        var options = new SparkExportOptions(4000, ThreadSelection.All, [], ThreadGroupingKind.ByPool, false, -1, 0, 3, false, "c", "engine", null);
+
+        var parsed = SamplerData.Parser.ParseFrom(SparkDataBuilders.BuildSampler(model, environment, options).ToByteArray());
+
+        // Widgets.tsx dereferences disk, the cpu usages and the memory pools with `!` and MsptWidget reads mspt.last5M.min
+        Assert.IsNotNull(parsed.Metadata.SystemStatistics.Disk, "system_statistics.disk must always be emitted");
+        Assert.IsNotNull(parsed.Metadata.SystemStatistics.Cpu.ProcessUsage);
+        Assert.IsNotNull(parsed.Metadata.SystemStatistics.Cpu.SystemUsage);
+        Assert.IsNotNull(parsed.Metadata.SystemStatistics.Memory.Physical);
+        Assert.IsNotNull(parsed.Metadata.SystemStatistics.Memory.Swap);
+        Assert.IsNotNull(parsed.Metadata.PlatformStatistics.Memory.Heap);
+
+        // statistics the host cannot supply must be omitted, not faked: an mspt skeleton crashes MsptWidget, a -1 sentinel renders "-1.00"
+        Assert.IsNull(parsed.Metadata.PlatformStatistics.Mspt, "mspt is emitted only with real rolling averages");
+        Assert.IsNull(parsed.Metadata.PlatformStatistics.Tps, "tps is emitted only when the host reported one");
+
+        environment.TpsLast1M = 19.8;
+        var withTps = SamplerData.Parser.ParseFrom(SparkDataBuilders.BuildSampler(model, environment, options).ToByteArray());
+        Assert.AreEqual(19.8, withTps.Metadata.PlatformStatistics.Tps.Last5M, 0.001);
+    }
+
+    [TestMethod]
+    public void DiskProbeReportsTheVolumeTheProcessWritesTo()
+    {
+        var environment = SparkEnvironment.From(NullGameAdapter.Instance, new DotSparkOptions());
+
+        Assert.IsTrue(environment.DiskTotalBytes > 0, "the probe must find the volume the process writes to");
+        Assert.IsTrue(environment.DiskUsedBytes >= 0);
+        Assert.IsTrue(environment.DiskUsedBytes <= environment.DiskTotalBytes);
     }
 
     [TestMethod]
@@ -159,7 +193,6 @@ public class SparkFormatTests
         var rootFrame = serverThread.Children[serverThread.ChildrenRefs[0]];
         Assert.AreEqual("Tick", rootFrame.MethodName);
 
-        // frames carrying a module must be attributed in class_sources (drives the viewer's Sources view)
         Assert.IsTrue(parsed.ClassSources.Count > 0);
         Assert.AreEqual("System.Private.CoreLib.dll", parsed.ClassSources["System.String"]);
     }

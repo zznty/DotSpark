@@ -3,8 +3,7 @@ using System.Text;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>Resolves native addresses with an ELF module's <c>.dynsym</c>/<c>.symtab</c>. Symbol tables
-/// are cached per file path on first use; <see cref="TryResolve"/> never blocks or throws.</summary>
+/// <summary>Resolves native addresses with an ELF module's <c>.dynsym</c>/<c>.symtab</c>, cached per file path; <see cref="TryResolve"/> never blocks or throws.</summary>
 public sealed class ElfSymbolResolver : ISymbolResolver
 {
     // a hit further below the sampled address than this is treated as a gap, not a symbol
@@ -45,12 +44,9 @@ public sealed class ElfSymbolResolver : ISymbolResolver
         if (ip < baseAddress)
             return false;
 
-        // Symbol addresses are link-time virtual addresses. Recover the load bias by anchoring the
-        // module's lowest mapped address -- what /proc maps and .NET module rundown report -- to the
-        // lowest non-writable PT_LOAD vaddr (vaddrs are page-aligned with their mappings, so
-        // Base == bias + that vaddr); a module whose only loads are writable falls back to the
-        // executable PT_LOAD's vaddr. Guessing a second anchor for a caller that passed the text
-        // mapping's own start instead would silently return neighbouring symbols, so we do not.
+        // Symbol addresses are link-time vaddrs: anchor the module's lowest mapped address (what /proc maps and .NET
+        // rundown report) to the lowest non-writable PT_LOAD vaddr (Base == bias + that vaddr); writable-only modules fall
+        // back to the executable PT_LOAD. We never guess a second anchor, which would silently return neighbouring symbols.
         ulong vaddr = (ip - baseAddress) + table.LoadVaddr;
         if (!TryResolveInTable(table, vaddr, out var name))
             return false;
@@ -176,8 +172,7 @@ public sealed class ElfSymbolResolver : ISymbolResolver
             System.IO.Path.GetFileName(path));
     }
 
-    /// <summary>Reads a symbol table section of <paramref name="sectionType"/> (2 = SHT_SYMTAB,
-    /// 11 = SHT_DYNSYM), using <c>sh_link</c> to reach its string table.</summary>
+    /// <summary>Reads a symbol table section of <paramref name="sectionType"/> (2 = SHT_SYMTAB, 11 = SHT_DYNSYM) via its <c>sh_link</c> string table.</summary>
     private static List<Symbol>? ReadSymbols(
         ReadOnlySpan<byte> data,
         ulong shoff,

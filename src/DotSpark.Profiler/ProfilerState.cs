@@ -5,24 +5,12 @@ using Silhouette;
 
 namespace DotSpark.Profiler;
 
-/// <summary>
-/// Collected profiler state: a fixed-size ring of events plus monotonic counters, with a deferred
-/// text log.
-/// </summary>
-/// <remarks>
-/// Callback side: the <c>Record*</c> methods only touch pre-allocated storage (array slot assignment,
-/// <see cref="Interlocked"/> increments) — no allocation, no lock, no blocking I/O — so they are safe
-/// from a GC callback. Name resolution happens in JIT/module callbacks (not GC callbacks), where the
-/// CLR permits the allocating calls the metadata API requires.
-/// <para>
-/// The file write is deferred: a dedicated background thread walks the ring every
-/// <see cref="FlushIntervalMs"/> milliseconds and appends new slots, so no callback ever touches the
-/// log. The stream is opened <c>WriteThrough</c> with <see cref="FileShare.ReadWrite"/> so a reader
-/// can tail it while the profilee runs.
-/// </para>
-/// Ring slots are read without synchronization: a reader may see a slot torn while it is overwritten.
-/// The sequence number lets the flusher detect and skip those.
-/// </remarks>
+/// <summary>Collected profiler state: a fixed-size ring of events plus monotonic counters, with a deferred text log.</summary>
+/// <remarks><c>Record*</c> runs on GC/suspension callbacks and touches pre-allocated storage and
+/// <see cref="Interlocked"/> only — no allocation, no lock, no blocking I/O; the allocating metadata lookups happen
+/// in JIT/module callbacks instead. A background thread appends new slots every <see cref="FlushIntervalMs"/> ms to
+/// a stream opened <c>WriteThrough</c> with <see cref="FileShare.ReadWrite"/>, so a reader can tail it while the
+/// profilee runs; the flusher skips torn ring slots by sequence number.</remarks>
 internal sealed class ProfilerState
 {
     internal static readonly ProfilerState Instance = new();
@@ -35,7 +23,8 @@ internal sealed class ProfilerState
 
     private static readonly string[] KindNames =
     [
-        "none", "gc-started", "gc-finished", "jit", "jit-cached", "module-loaded", "module-unloaded", "assembly-loaded",
+        "none", "gc-started", "gc-finished", "jit", "jit-cached", "module-loaded", "module-unloaded", "assembly-loaded", "attach-complete",
+        "suspend-started", "suspend-finished", "resume-started", "resume-finished", "suspend-aborted",
     ];
 
     private readonly ProfilerEvent[] _ring = new ProfilerEvent[RingCapacity];
@@ -49,17 +38,29 @@ internal sealed class ProfilerState
     private long _flushed;
     private long _gcCount;
     private long _jitCount;
+    private long _suspendCount;
     private long _gcStartTicks;
+    private long _suspendStartTicks;
     private long _epochMs;
     private volatile bool _shutdown;
     private Thread? _flusher;
     private FileStream? _log;
     private string _logPath = "";
+    private string _requestedLogPath = "";
+
+    /// <summary>Attach mode: the log path comes from the attach payload rather than the environment.</summary>
+    internal bool Attached { get; private set; }
+
+    /// <summary>Overrides the log destination; must run before <see cref="Start"/>.</summary>
+    internal void ConfigureForAttach(string logPath)
+    {
+        _requestedLogPath = logPath;
+        Attached = true;
+    }
 
     private ProfilerState()
     {
-        // Anchored in the constructor, not Start(): the event mask is set before Start runs, so a
-        // callback on another thread can record before Start executes and must still see a wall clock.
+        // Anchored here, not in Start(): the event mask is set before Start runs, so a callback on another thread can record first and must still see a wall clock.
         _epochMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Environment.TickCount64;
         _ringPin = GCHandle.Alloc(_ring, GCHandleType.Pinned);
     }
@@ -74,6 +75,8 @@ internal sealed class ProfilerState
     internal long GcCount => Volatile.Read(ref _gcCount);
 
     internal long JitMethodCount => Volatile.Read(ref _jitCount);
+
+    internal long SuspendCount => Volatile.Read(ref _suspendCount);
 
     internal NativeBuffer EventBuffer()
     {
@@ -128,8 +131,7 @@ internal sealed class ProfilerState
         _details[slot] = detail;
     }
 
-    // --- GC: callbacks here must not allocate, so the detail stays null and the flusher renders the
-    // numeric fields instead.
+    // --- GC: callbacks must not allocate, so the detail stays null and the flusher renders the numeric fields.
 
     internal void RecordGcStarted(int generationBits, int reason)
     {
@@ -138,13 +140,43 @@ internal sealed class ProfilerState
         Record(ProfilerEventKind.GcStarted, generationBits, reason, 0, 0, null);
     }
 
+    internal void RecordAttachComplete() => Record(ProfilerEventKind.AttachCompleted, 0, 0, 0, 0, _logPath);
+
     internal void RecordGcFinished()
     {
         long duration = Environment.TickCount64 - Volatile.Read(ref _gcStartTicks);
         Record(ProfilerEventKind.GcFinished, 0, duration, 0, 0, null);
     }
 
-    // --- JIT / modules / assemblies
+    // --- runtime suspensions: the same allocation-free rule as GC (they run with the runtime stopped), so the
+    // reason stays numeric. The start tick is overwritten per attempt — the band reflects the last one.
+
+    internal void RecordSuspendStarted(int reason)
+    {
+        Volatile.Write(ref _suspendStartTicks, Environment.TickCount64);
+        Interlocked.Increment(ref _suspendCount);
+        Record(ProfilerEventKind.SuspendStarted, 0, reason, 0, 0, null);
+    }
+
+    internal void RecordSuspendFinished() => Record(ProfilerEventKind.SuspendFinished, 0, 0, 0, 0, null);
+
+    internal void RecordResumeStarted() => Record(ProfilerEventKind.ResumeStarted, 0, 0, 0, 0, null);
+
+    /// <summary>End of a pause: <c>Value</c> is the suspend-started → resume-finished duration in ms.</summary>
+    internal void RecordResumeFinished()
+    {
+        long start = Volatile.Read(ref _suspendStartTicks);
+        Volatile.Write(ref _suspendStartTicks, 0);
+        long duration = start == 0 ? 0 : Environment.TickCount64 - start;
+        Record(ProfilerEventKind.ResumeFinished, 0, duration, 0, 0, null);
+    }
+
+    internal void RecordSuspendAborted()
+    {
+        Volatile.Write(ref _suspendStartTicks, 0);
+        Record(ProfilerEventKind.SuspendAborted, 0, 0, 0, 0, null);
+    }
+
 
     internal void RecordJit(FunctionId functionId, long address, long size, string? detail)
     {
@@ -201,10 +233,7 @@ internal sealed class ProfilerState
         }
     }
 
-    /// <summary>
-    /// The profiling API hands out AddRef'd metadata interfaces that the caller owns, so the import is
-    /// released before returning rather than cached across callbacks.
-    /// </summary>
+    /// <summary>The profiling API hands out AddRef'd metadata interfaces the caller owns, so the import is released before returning rather than cached across callbacks.</summary>
     private string? ResolveMethodName(in FunctionInfo function)
     {
         if (Info is not { } info)
@@ -265,13 +294,14 @@ internal sealed class ProfilerState
 
     private static int Slot(ModuleId moduleId) => (int)((long)moduleId.Value >> 4) & (ModuleCacheSlots - 1);
 
-    // --- log
 
     private void OpenLog()
     {
-        string path = Environment.GetEnvironmentVariable("DOTSPARK_PROFILER_LOG") is { Length: > 0 } configured
-            ? configured
-            : $"/tmp/dotspark-profiler-{Environment.ProcessId}.log";
+        string path = _requestedLogPath is { Length: > 0 } requested
+            ? requested
+            : Environment.GetEnvironmentVariable("DOTSPARK_PROFILER_LOG") is { Length: > 0 } configured
+                ? configured
+                : $"/tmp/dotspark-profiler-{Environment.ProcessId}.log";
 
         try
         {
@@ -291,8 +321,7 @@ internal sealed class ProfilerState
         }
         catch
         {
-            // Unwritable target: keep collecting in memory and report an empty path. Deliberately no
-            // retry, so a bad path cannot become a retry storm on the flusher thread.
+            // Unwritable target: keep collecting in memory, report an empty path, and no retry — a bad path must not become a retry storm.
             _log = null;
             _logPath = "";
         }
@@ -361,8 +390,7 @@ internal sealed class ProfilerState
         }
         catch
         {
-            // Never let logging fault the profilee: a full disk or a disposed stream just ends the
-            // text log, the ring keeps working.
+            // Never let logging fault the profilee: a full disk or a disposed stream ends the text log, the ring keeps working.
             _log = null;
         }
 
@@ -394,6 +422,17 @@ internal sealed class ProfilerState
                 }
 
                 break;
+            case ProfilerEventKind.SuspendStarted:
+                Append(destination, ref length, SuspendReasonName(e.Value));
+                break;
+            case ProfilerEventKind.ResumeFinished:
+                Append(destination, ref length, "durationMs=");
+                if (e.Value.TryFormat(destination[length..], out int pauseDigits))
+                {
+                    length += pauseDigits;
+                }
+
+                break;
             case ProfilerEventKind.JitCompilationFinished:
                 Append(destination, ref length, "addr=0x");
                 if (e.Address.TryFormat(destination[length..], out int hex, "x"))
@@ -417,6 +456,21 @@ internal sealed class ProfilerState
 
         return length;
     }
+
+    /// <summary>Maps <c>COR_PRF_SUSPEND_REASON</c> to the tag the host splits GC from non-GC pauses on. The
+    /// vocabulary is closed: an undocumented value reads as <c>other</c>, never a bogus tag the host would trust.</summary>
+    private static string SuspendReasonName(long reason) => reason switch
+    {
+        1 => "gc",
+        2 => "appdomain-shutdown",
+        3 => "code-pitching",
+        4 => "shutdown",
+        6 => "debugger",
+        7 => "gc-prep",
+        8 => "rejit",
+        9 => "profiler",
+        _ => "other",
+    };
 
     private static int RenderGenerations(Span<char> destination, int bits)
     {

@@ -1,9 +1,7 @@
 namespace DotSpark.Se;
 
-/// <summary>
-/// Space Engineers hooks <see cref="SeGameAdapter"/> must bind to before its stubbed members can be
-/// implemented. Plain strings so the launcher UI can surface the list without referencing game code.
-/// </summary>
+/// <summary>Space Engineers hooks <see cref="SeGameAdapter"/> must bind to before its stubbed members can be
+/// implemented; plain strings so the launcher UI can surface the list without referencing game code.</summary>
 public static class SeProfilerTargets
 {
     public const string TickCounter =

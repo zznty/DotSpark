@@ -1,10 +1,7 @@
 namespace DotSpark.Sampling;
 
-/// <summary>
-/// Fixed-interval time series with delta-encoded timestamps, matching the shape spark's metric
-/// series use on the wire (`start_timestamp_ms` + `repeated uint32 timestamp_deltas_ms` + values).
-/// Retention is one hour at the configured interval, the same order of magnitude spark keeps.
-/// </summary>
+/// <summary>Spark's metric-series wire shape: <c>start_timestamp_ms</c> plus delta-encoded timestamps and values,
+/// one hour of retention.</summary>
 public sealed class MetricSeriesStore
 {
     public const int RetentionMs = 3_600_000;
