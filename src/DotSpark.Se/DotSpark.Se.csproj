@@ -6,22 +6,26 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <PackageType>CringePlugin</PackageType>
-    <AssemblyName>DotSpark.Se</AssemblyName>
-    <RootNamespace>DotSpark.Se</RootNamespace>
-    <PackageId>DotSpark.Se</PackageId>
     <Title>DotSpark profiler for Space Engineers</Title>
     <Description>spark-compatible profiler plugin for the Space Engineers launcher: collects CPU samples, CLR events, runtime counters and heap data and writes .sparkprofile/.sparkhealth/.sparkheap artifacts plus the live viewer channel.</Description>
     <Version>0.1.0-preview.1</Version>
     <Authors>zznty</Authors>
     <IsPackable>true</IsPackable>
-    <NoWarn>$(NoWarn);NU1701</NoWarn>
-    <!-- the CringePlugins closure carries net472 reference assemblies; the loader never uses them here -->
+    <NoWarn>$(NoWarn);NU1701;CS0436</NoWarn>
     <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3246</MSBuildWarningsAsMessages>
   </PropertyGroup>
+  
+  <ItemGroup>
+    <Publicize Include="Sandbox.Game:Sandbox.MySandboxGame.m_lastFrameTimeStamp" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="CringePlugins" ExcludeAssets="runtime; native" />
     <PackageReference Include="CringePlugins.MSBuild" PrivateAssets="All" />
+    <PackageReference Include="Krafs.Publicizer">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
   </ItemGroup>
 
   <ItemGroup>

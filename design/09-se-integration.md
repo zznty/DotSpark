@@ -126,30 +126,55 @@ after which `Update()` is **no longer called for the rest of the session**
 
 ```
 src/DotSpark.Se/
-  Plugin.cs              Plugin : IPluginWithServices (the single IPlugin type): lifecycle, session ownership
-  SeChannelAdapter.cs    IGameAdapter decorator: probes the adapter, degrades stubbed channels, records provenance
-  SeGameAdapter.cs       IGameAdapter implementation: host facts implemented, game members are hard stubs
-  SeConfig.cs            config POCO (`dotspark.json`) + Default
-  SeProfilerTargets.cs   the Space Engineers hooks the stubs name, as strings
+  Plugin.cs                        Plugin : IPluginWithServices: the host lifecycle + composition, nothing else
+  SePluginPaths.cs                 plugin/artifact/log directories (host metadata -> assembly -> base directory)
+  SeConfig.cs                      config POCO (`dotspark.json`) + Default (public: the file's schema)
+  Configuration/
+    SeConfigProvider.cs            registration with the launcher's config service, defaults when absent
+  Profiling/
+    ProfilerOptionsFactory.cs      SeConfig + artifact directory -> DotSparkOptions
+    ProfilerCoordinator.cs         the two lifetimes and the policy between them (ring vs foreground run)
+  Live/
+    LiveChannelService.cs          viewer channel + the once-per-interval publish pump
+  SeChannelAdapter.cs              IGameAdapter decorator: probes, degrades stubbed channels, records provenance
+  SeGameAdapter.cs                 IGameAdapter implementation: host facts implemented, game members are hard stubs
+  SeProfilerTargets.cs             the Space Engineers hooks the stubs name, as strings
 ```
 
-The plugin's public surface *is* the launcher's control surface — a UI panel (§7) and a hotkey are not built yet,
-this iteration is the lifecycle they would drive:
+One service, one job: `Plugin` owns no profiling state, `ProfilerCoordinator` owns no I/O paths, and the options
+factory owns no lifetimes. None of them locks: the host drives every member from the game's plugin loop (one
+thread), and nothing in this assembly is reached from a session timer or an EventPipe callback — the sessions
+synchronise their own state. Logging is the launcher's: each type uses a static NLog logger
+(`LogManager.GetCurrentClassLogger()`, the host's own convention), and the NLog reference is
+`ExcludeAssets="runtime"` so a plugin deployment carries no second, unconfigured copy — the launcher's
+`LogManager` and its targets (file, error file, coloured console) apply, with the type name as the logger.
+Game data still reaches DotSpark only
+through the channel decorator, and the public types (`Plugin`, `SeGameAdapter`, `SeConfig`) keep the namespaces
+the launcher already references - the services around them are internal, so the separation is free to change.
+
+`Plugin` is the host adapter and the composition root: `RegisterServices`, `Init`, `Update`, `Dispose`. There is no
+public control API, because nothing outside this assembly consumes one: the control surface lives on the services
+that own the state, and the drivers today are the lifecycle itself — `Init` attaches the ring, `Update` pumps the
+live statistics. A launcher panel would call the coordinator in-process (§7) and, when it lands, that is the point
+to decide what (if anything) becomes a contract for the launcher.
 
 | Member | What it does |
 |---|---|
 | `static RegisterServices(IServiceCollection)` | registers `SeGameAdapter` in the plugin's own container |
-| `Init(IPluginContext)` | resolves the adapter and `dotspark.json`, then calls `OnSessionLoad()`. Never throws |
-| `OnSessionLoad()` | attaches the background ring profiler. Idempotent |
-| `StartProfiler()` | stops the background profiler, starts a foreground run that exports itself at the end. Idempotent while one runs |
-| `StopProfilerAndExport(out samplerPath, out healthPath)` | ends the foreground run, writes `.sparkprofile` + `.sparkhealth`, resumes the background profiler. Paths are empty when the export failed |
-| `TakeProfile()` | exports the retained history of the collecting session **without stopping it** (the "what just happened" button); returns the path |
-| `StopBackgroundProfiler()` | stops the background profiler and discards its ring. Idempotent |
-| `StartLive()` | opens the viewer channel of the collecting session, returns the URL |
-| `Ring` | `(Windows, Nodes, Samples)` of the background ring, or `null` while it is not collecting |
-| `BackgroundRunning` / `ForegroundRunning` / `LastError` | status for a launcher UI; `LastError` is the last failure of an entry point, cleared by the next success |
-| `Update()` | live-statistics pump, once per launcher frame; never throws |
-| `Dispose()` | stops both sessions, disposes the adapter and the config reference |
+| `Init(IPluginContext)` | composes the paths, log, config provider, options factory and coordinator, then attaches the background ring. Never throws |
+| `ProfilerCoordinator.TryAttachBackground(out error)` | attaches the background ring profiler. Idempotent, config-gated |
+| `ProfilerCoordinator.TryStartForeground(out error)` | stops the ring, starts a foreground run that exports itself at the end. Idempotent while one runs |
+| `ProfilerCoordinator.TryStopForegroundAndExport(out samplerPath, out healthPath, out error)` | ends the foreground run, writes `.sparkprofile` + `.sparkhealth`, resumes the ring. Paths are empty when the export failed |
+| `ProfilerCoordinator.TryTakeSnapshot(out path, out error)` | exports the retained history of the collecting session **without stopping it** (the "what just happened" button) |
+| `ProfilerCoordinator.TryStopBackground(out error)` | stops the ring and discards it. Idempotent |
+| `LiveChannelService.TryStart(out url, out error)` | opens the viewer channel of the collecting session |
+| `ProfilerCoordinator.Ring` / `BackgroundRunning` / `ForegroundRunning` | status for a panel: the retained history and which run is collecting |
+| `Update()` | pumps the live statistics through the live service, once per launcher frame; never throws |
+| `Dispose()` | stops both sessions, then disposes the log and the config reference |
+
+Failures are *returned* by the `Try…` members and *logged* through NLog; there is no shared `LastError` to go
+stale, and a secondary failure (a ring stop around a foreground run, a failed resume) is logged rather than
+reported as the outcome of the action the caller asked for.
 
 No public method throws: the host treats an exception out of an entry point as fatal for the whole plugin
 (`PluginWrapper` stops calling `Update()` for the rest of the session, §2), so failures land in `LastError` instead.
@@ -158,9 +183,9 @@ No public method throws: the host treats an exception out of an entry point as f
 
 `PluginsLifetime` adds the plugin to `MyPlugins.m_plugins`; Space Engineers calls `IPlugin.Init` during game boot,
 with the game assemblies loaded and the first frame not yet run — the point at which spark's background profiler
-starts. `Init` builds the adapter, registers/reads `dotspark.json` and calls `OnSessionLoad()`, which starts a
-session with `Background = true`, `BackgroundWindows`/`PruneIntervalSeconds` from config, the bundled sidecar and
-artifacts under `<plugin directory>/dotspark`. Calling `Init`/`OnSessionLoad` twice does not stack sessions.
+starts. `Init` composes the services and the ring session (`Background = true`, `BackgroundWindows`/`PruneIntervalSeconds`
+from config, the bundled sidecar, artifacts under `<plugin directory>/dotspark`). Calling `Init` twice does not
+stack sessions.
 
 **There is no startup profiler path, on purpose.** The window from process start to session load is not covered: the
 CLR is up before any plugin is, and CringePlugins has no hook earlier than `Init`. What that costs is bounded and
@@ -306,8 +331,9 @@ foreground exports are `dotspark-<timestamp>.sparkprofile`/`.sparkhealth`, and t
 
 ## 7. Launcher UI (not built yet)
 
-No `IRenderComponent` ships in this iteration: the plugin is controlled through its lifecycle methods (§3), which a
-later `SePanel` and the `IHandleInputPlugin` hotkey would both drive — that single control path is why the methods,
+No `IRenderComponent` ships in this iteration: a `SePanel` would hold the coordinator and the live service
+directly (§3) — they are internal to this assembly — and the `IHandleInputPlugin` hotkey would drive the same
+objects — that single control path is why the methods,
 not the session, own the state machine. The planned shape, for the panel to implement:
 
 | Control | Call |

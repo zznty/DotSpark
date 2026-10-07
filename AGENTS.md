@@ -14,7 +14,8 @@ src/DotSpark.Profiler/          NativeAOT sidecar: ICorProfiler callbacks (Silho
 src/DotSpark.Ipc/               out-of-process attach executor (EventPipe/ClrMD/perfmap)
 src/DotSpark.Cli/               dotspark CLI entry point
 src/DotSpark.Bench/             synthetic game-like process + its IGameAdapter module
-src/DotSpark.Se/                CringePlugin for the Space Engineers launcher (game adapter)
+src/DotSpark.Se/                CringePlugin for the Space Engineers launcher (Plugin = host lifecycle +
+                                 composition; the services are internal, nothing is public API but the host)
 test/DotSpark.Tests/            unit + fidelity tests
 design/                         design documents, one per subsystem (see design/00-overview.md)
 ```
@@ -163,6 +164,11 @@ running the build. Building with the portable SDK (e.g. `~/.dotnet/dotnet`) is t
 
 - Spark fidelity is verified, not assumed: field numbers are checked against the upstream protos, and
   generated artifacts are round-tripped in tests.
+- A lock must name the second thread. Shared state touched from one thread only gets none: the SE plugin is
+  main-thread-only (`PluginWrapper` drives `Init`/`Update`/`Dispose` from the game's plugin loop), so its
+  services hold no locks; `DotSpark.Common` locks only what is reached from an EventPipe/EventSource callback
+  thread, one of the session's own timers, or the exporter thread of an out-of-process collector. A lock around a
+  read of state that one thread writes is ceremony and will be deleted in review.
 - The viewer is the client. If the viewer needs a field populated to render (for example
   `timeWindowStatistics` for every id in `timeWindows`, or `system_statistics.disk`, which `DiskWidget`
   dereferences unconditionally), populate it — even when the source data is synthetic. Where we cannot fill a
