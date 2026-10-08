@@ -11,6 +11,9 @@ namespace DotSpark.Tests;
 [TestClass]
 public class SparkFormatTests
 {
+    private static DateTimeOffset UnixMs(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms);
+    private static TimeSpan Millis(double ms) => TimeSpan.FromMilliseconds(ms);
+
     // the wire contract is the field numbers (names are not transmitted), pinned to lucko/spark's spark-common protos
     [TestMethod]
     public void FieldNumbersMatchUpstreamWireContract()
@@ -253,16 +256,16 @@ public class SparkFormatTests
     [TestMethod]
     public void TickFilterAcceptsOnlyExceedingTicks()
     {
-        var filter = new TickFilter(100);
+        var filter = new TickFilter(TimeSpan.FromMilliseconds(100));
         Assert.IsTrue(filter.Enabled);
-        Assert.IsFalse(filter.Accept(1_000));
+        Assert.IsFalse(filter.Accept(UnixMs(1_000)));
 
-        filter.OnTick(new TickRecord(1, 20, 2_000));
-        filter.OnTick(new TickRecord(2, 300, 3_000));
+        filter.OnTick(new TickRecord(1, Millis(20), UnixMs(2_000)));
+        filter.OnTick(new TickRecord(2, Millis(300), UnixMs(3_000)));
         Assert.AreEqual(1, filter.IncludedTicks);
-        Assert.IsFalse(filter.Accept(1_500));
-        Assert.IsTrue(filter.Accept(2_900));
-        Assert.IsFalse(filter.Accept(3_500));
+        Assert.IsFalse(filter.Accept(UnixMs(1_500)));
+        Assert.IsTrue(filter.Accept(UnixMs(2_900)));
+        Assert.IsFalse(filter.Accept(UnixMs(3_500)));
     }
 
     private static SampleModel BuildModel()

@@ -8,12 +8,22 @@ public enum PlatformType
     Application = 3
 }
 
-public readonly record struct TickRecord(long Tick, double DurationMs, long EndUnixMs);
+public readonly record struct TickRecord(long Tick, TimeSpan Duration, DateTimeOffset EndTime);
 
-public readonly record struct WorldInfo(int Players, int Entities, int TileEntities, int Chunks);
+public readonly record struct WorldInfo(
+    int Players,
+    int Entities,
+    int TileEntities,
+    int Chunks,
+    IReadOnlyDictionary<string, int> EntityTypes,
+    IReadOnlyList<DataPackInfo> DataPacks,
+    string WorldName,
+    IReadOnlyList<ChunkInfo> ChunkBreakdown);
 
-/// <summary>Host-side contract: the only place game-specific knowledge enters DotSpark. Everything the collector
-/// cannot know by itself (ticks, world counts, sources, server config) is asked here.</summary>
+public readonly record struct ChunkInfo(int X, int Z, int TotalEntities, IReadOnlyDictionary<string, int> EntityCounts);
+
+public readonly record struct DataPackInfo(string Name, string Description, string Source, bool BuiltIn);
+
 public interface IGameAdapter : IDisposable
 {
     string Name { get; }
@@ -26,12 +36,10 @@ public interface IGameAdapter : IDisposable
 
     long CurrentTick { get; }
 
-    double LastTickDurationMs { get; }
+    TimeSpan LastTickDuration { get; }
 
-    /// <summary>The game's target tick rate; the viewer's TPS widget colours against it and falls back to its own thresholds for 0.</summary>
     double GameTargetTps => 0;
 
-    /// <summary>The game's maximum ideal milliseconds per tick, or 0 when unknown.</summary>
     double GameMaxIdealMspt => 0;
 
     event Action<TickRecord>? TickCompleted;
@@ -44,7 +52,6 @@ public interface IGameAdapter : IDisposable
 
     IReadOnlyDictionary<string, string> ExtraMetadata { get; }
 
-    /// <summary>Optional per-tick phase measurement (tick timeline). Null when the host cannot measure phases.</summary>
     IPhaseTimelineSource? PhaseTimeline => null;
 }
 
@@ -64,7 +71,7 @@ public sealed class NullGameAdapter : IGameAdapter
 
     public long CurrentTick => 0;
 
-    public double LastTickDurationMs => 0;
+    public TimeSpan LastTickDuration => TimeSpan.Zero;
 
     public event Action<TickRecord>? TickCompleted
     {
@@ -80,7 +87,5 @@ public sealed class NullGameAdapter : IGameAdapter
 
     public IReadOnlyDictionary<string, string> ExtraMetadata => new Dictionary<string, string>();
 
-    public void Dispose()
-    {
-    }
+    public void Dispose() { }
 }

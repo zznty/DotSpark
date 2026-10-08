@@ -14,9 +14,7 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         if (args.Length == 0)
-        {
             return PrintUsage();
-        }
 
         var command = args[0];
         var rest = args[1..];

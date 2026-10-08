@@ -4,28 +4,17 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <EnableDynamicLoading>true</EnableDynamicLoading>
-    <PackageType>CringePlugin</PackageType>
+    <PackageType>CringePluginDedicated;TorchPlugin</PackageType>
     <Title>DotSpark profiler for Space Engineers</Title>
     <Description>spark-compatible profiler plugin for the Space Engineers launcher: collects CPU samples, CLR events, runtime counters and heap data and writes .sparkprofile/.sparkhealth/.sparkheap artifacts plus the live viewer channel.</Description>
-    <Version>0.1.0-preview.1</Version>
     <Authors>zznty</Authors>
-    <IsPackable>true</IsPackable>
     <NoWarn>$(NoWarn);NU1701;CS0436</NoWarn>
     <MSBuildWarningsAsMessages>$(MSBuildWarningsAsMessages);MSB3246</MSBuildWarningsAsMessages>
+    <RestoreAdditionalProjectSources>https://ng.zznty.net/v3/index.json</RestoreAdditionalProjectSources>
   </PropertyGroup>
   
   <ItemGroup>
-    <Publicize Include="Sandbox.Game:Sandbox.MySandboxGame.m_lastFrameTimeStamp" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="CringePlugins" ExcludeAssets="runtime; native" />
-    <PackageReference Include="CringePlugins.MSBuild" PrivateAssets="All" />
-    <PackageReference Include="Krafs.Publicizer">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
+    <PackageReference Include="Torch.Provider" Version="*" ExcludeAssets="runtime; native" />
   </ItemGroup>
 
   <ItemGroup>

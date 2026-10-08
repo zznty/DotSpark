@@ -1,8 +1,2 @@
 <Project Sdk="Microsoft.NET.Sdk">
-
-  <PropertyGroup>
-    <AssemblyName>DotSpark.Profiler.Abstractions</AssemblyName>
-    <RootNamespace>DotSpark.Profiler.Abstractions</RootNamespace>
-  </PropertyGroup>
-
 </Project>

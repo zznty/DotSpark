@@ -3,8 +3,7 @@ using Silhouette;
 
 namespace DotSpark.Profiler;
 
-/// <summary>ICorProfiler callbacks feeding <see cref="ProfilerState"/>; the GUID is the CLR profiler identity
-/// (<c>CORECLR_PROFILER</c>) and Silhouette's generator emits <c>DllGetClassObject</c> for it.</summary>
+// ICorProfiler callbacks feeding ProfilerState. GUID is the CLR profiler identity (CORECLR_PROFILER); Silhouette's generator emits DllGetClassObject for it.
 [Profiler(ProfilerIdentity.GuidString)]
 internal sealed partial class DotSparkCorProfiler : CorProfilerCallback5Base
 {
@@ -19,17 +18,13 @@ internal sealed partial class DotSparkCorProfiler : CorProfilerCallback5Base
 
     protected override HResult Initialize(int iCorProfilerInfoVersion) => Activate(iCorProfilerInfoVersion);
 
-    /// <summary>Runtime attach path (DiagnosticsClient.AttachProfiler): the payload is the log destination as UTF-8 text. Silhouette's base returns E_NOTIMPL here, which the runtime reports as NOT_ATTACHABLE.</summary>
+    // Runtime attach path (DiagnosticsClient.AttachProfiler): payload is the log destination as UTF-8 text. Silhouette's base returns E_NOTIMPL here, which the runtime reports as NOT_ATTACHABLE.
     protected override HResult InitializeForAttach(int iCorProfilerInfoVersion, ReadOnlySpan<byte> clientData)
     {
         if (clientData.Length > 0)
-        {
             ProfilerState.Instance.ConfigureForAttach(System.Text.Encoding.UTF8.GetString(clientData).Trim());
-        }
         else
-        {
             ProfilerState.Instance.ConfigureForAttach(string.Empty);
-        }
 
         return Activate(iCorProfilerInfoVersion);
     }
@@ -44,15 +39,11 @@ internal sealed partial class DotSparkCorProfiler : CorProfilerCallback5Base
     {
         // SetEventMask2 and the GC/JIT callback set both require the ICorProfilerInfo5 interface.
         if (iCorProfilerInfoVersion < 5 || ICorProfilerInfo5 is null)
-        {
             return HResult.E_FAIL;
-        }
 
         HResult result = ICorProfilerInfo5.SetEventMask2(EventMask, COR_PRF_HIGH_MONITOR.COR_PRF_HIGH_MONITOR_NONE);
         if (!result.IsOK)
-        {
             return result;
-        }
 
         ProfilerState.Instance.Info = ICorProfilerInfo;
         ProfilerState.Instance.Start();
@@ -65,9 +56,7 @@ internal sealed partial class DotSparkCorProfiler : CorProfilerCallback5Base
         for (int i = 0; i < generationCollected.Length; i++)
         {
             if (generationCollected[i])
-            {
                 generations |= 1 << i;
-            }
         }
 
         ProfilerState.Instance.RecordGcStarted(generations, (int)reason);
@@ -123,9 +112,7 @@ internal sealed partial class DotSparkCorProfiler : CorProfilerCallback5Base
         {
             HResult<FunctionInfo> function = info.GetFunctionInfo(functionId);
             if (function.Error.IsOK)
-            {
                 detail = ProfilerState.Instance.DescribeFunction(function.Result);
-            }
 
             HResult<CodeInfo> code = info.GetCodeInfo(functionId);
             if (code.Error.IsOK)

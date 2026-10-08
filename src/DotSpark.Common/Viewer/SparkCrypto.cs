@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 
 namespace DotSpark.Viewer;
 
-/// <summary>spark's viewer socket: RSASSA-PKCS1-v1_5 with SHA-256 over 2048-bit RSA, public keys as SPKI, private keys as PKCS#8.</summary>
+// spark viewer socket: RSASSA-PKCS1-v1_5 with SHA-256 over 2048-bit RSA, public keys as SPKI, private keys as PKCS#8.
 public static class SparkCrypto
 {
     public const int KeySizeBits = 2048;

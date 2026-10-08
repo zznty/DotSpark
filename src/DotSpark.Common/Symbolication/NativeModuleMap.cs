@@ -2,10 +2,8 @@ using System.Globalization;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>A file-backed module's mapped extent; <paramref name="Base"/> is the lowest mapped address (the load-bias anchor).</summary>
 public readonly record struct ModuleRange(ulong Base, ulong End, string Path);
 
-/// <summary>File-backed module mappings from <c>/proc/{pid}/maps</c>; lock-free readers, <see cref="Refresh"/> publishes a new merged array.</summary>
 public sealed class NativeModuleMap
 {
     private readonly int _pid;

@@ -3,41 +3,31 @@ using DotSpark.Symbolication;
 
 namespace DotSpark.Collection;
 
-/// <summary>Shared state every collector writes into. One instance per profiling session.</summary>
-public sealed class CollectionContext : IDisposable
+public sealed class CollectionContext(
+    DotSparkOptions options,
+    SampleModel model,
+    SymbolResolverChain resolvers,
+    ManagedMethodTable? methods = null) : IDisposable
 {
-    public CollectionContext(DotSparkOptions options, SampleModel model, SymbolResolverChain resolvers, ManagedMethodTable? methods = null)
-    {
-        Options = options;
-        Timeline = new TickTimelineModel(options.TimelineTicks, options.TimelineToleranceMs);
-        ManagedMethods = methods ?? new ManagedMethodTable();
-        Model = model;
-        Resolvers = resolvers;
-        Pid = options.Pid != 0 ? options.Pid : Environment.ProcessId;
-        IsSelf = Pid == Environment.ProcessId;
-        ThreadNames = new ThreadNameMap(Pid);
-    }
+    public DotSparkOptions Options { get; } = options;
 
-    public DotSparkOptions Options { get; }
+    public SampleModel Model { get; } = model;
 
-    public SampleModel Model { get; }
+    public SymbolResolverChain Resolvers { get; } = resolvers;
 
-    public SymbolResolverChain Resolvers { get; }
+    public ManagedMethodTable ManagedMethods { get; } = methods ?? new ManagedMethodTable();
 
-    public ManagedMethodTable ManagedMethods { get; }
+    public TickFilter TickFilter { get; set; } = new(TimeSpan.Zero);
 
-    public TickFilter TickFilter { get; set; } = new(0);
+    public int Pid { get; } = options.Pid != 0 ? options.Pid : Environment.ProcessId;
 
-    public int Pid { get; }
+    public bool IsSelf => Pid == Environment.ProcessId;
 
-    public bool IsSelf { get; }
-
-    public ThreadNameMap ThreadNames { get; }
+    public ThreadNameMap ThreadNames { get; } = new(options.Pid != 0 ? options.Pid : Environment.ProcessId);
 
     public MetricSeriesStore Series { get; } = new();
 
-    /// <summary>Tick timeline: instrumented phases plus the process-wide bands (GC pause / EE suspension).</summary>
-    public TickTimelineModel Timeline { get; }
+    public TickTimelineModel Timeline { get; } = new(options.TimelineTicks, options.TimelineToleranceMs);
 
     public long SampleCount;
 
@@ -80,12 +70,11 @@ public sealed class CollectionContext : IDisposable
     {
         for (var i = GcRecords.Count - 1; i >= 0; i--)
         {
-            if (!GcRecords[i].Completed)
-            {
-                GcRecords[i] = GcRecords[i] with { DurationMs = relativeMs - GcRecords[i].StartRelativeMs, Completed = true };
-                TotalPauseMs += (long)GcRecords[i].DurationMs;
-                return;
-            }
+            if (GcRecords[i].Completed)
+                continue;
+            GcRecords[i] = GcRecords[i] with { DurationMs = relativeMs - GcRecords[i].StartRelativeMs, Completed = true };
+            TotalPauseMs += (long)GcRecords[i].DurationMs;
+            return;
         }
     }
 

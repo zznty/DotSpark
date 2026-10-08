@@ -3,7 +3,6 @@ using DotSpark.Game;
 
 namespace DotSpark.Bench;
 
-/// <summary>Raw stopwatch spans of one tick, recorded on the ticking thread by <see cref="Server"/> and converted once the tick ends.</summary>
 internal struct PhaseSpans
 {
     public long TickStart;
@@ -20,10 +19,6 @@ internal struct PhaseSpans
     public long WaitEnd;
 }
 
-/// <summary>The bench's tick timeline: one tick's phases, measured with <c>Stopwatch.GetTimestamp()</c> on the ticking thread and published once per completed tick.</summary>
-/// <remarks>Phases are wall-clock and inclusive of their children; the <c>parallel_wait</c> band (the pool-burst
-/// join gap) is carved out of every phase containing it, so a tick satisfies
-/// <c>FrameMs == sum(top-level phases) + sum(bands)</c>; GC/EE pauses are host-derived bands.</remarks>
 internal sealed class TickPhaseTimeline : IPhaseTimelineSource
 {
     internal const string ParallelWaitBand = "parallel_wait";
@@ -60,27 +55,26 @@ internal sealed class TickPhaseTimeline : IPhaseTimelineSource
 
     public IReadOnlyDictionary<string, string> InstrumentationProvenance => Provenance;
 
-    /// <summary>Converts raw spans into the tick's sample — the only place ms conversion and band carving happen (the vector follows <c>Paths</c>' order).</summary>
-    internal static TickPhaseSample Create(long tick, long endUnixMs, in PhaseSpans spans)
+    internal static TickPhaseSample Create(long tick, DateTimeOffset endTime, in PhaseSpans spans)
     {
-        var frameMs = Ms(spans.TickEnd - spans.TickStart);
-        var waitMs = Ms(spans.WaitEnd - spans.WaitStart);
+        var frame = Stopwatch.GetElapsedTime(spans.TickStart, spans.TickEnd);
+        var wait = Stopwatch.GetElapsedTime(spans.WaitStart, spans.WaitEnd);
 
-        var phases = new (string PhasePath, double Ms)[Paths.Length];
-        phases[0] = (Paths[0], NonNegative(frameMs - waitMs));
-        phases[1] = (Paths[1], NonNegative(Ms(spans.UpdateEnd - spans.UpdateStart) - waitMs));
-        phases[2] = (Paths[2], Ms(spans.PhysicsEnd - spans.PhysicsStart));
-        phases[3] = (Paths[3], Ms(spans.ScriptsEnd - spans.ScriptsStart));
-        phases[4] = (Paths[4], NonNegative(Ms(spans.NetworkEnd - spans.NetworkStart) - waitMs));
+        var phases = new (string PhasePath, TimeSpan Time)[Paths.Length];
+        phases[0] = (Paths[0], NonNegative(frame - wait));
+        phases[1] = (Paths[1], NonNegative(Span(spans.UpdateStart, spans.UpdateEnd) - wait));
+        phases[2] = (Paths[2], Span(spans.PhysicsStart, spans.PhysicsEnd));
+        phases[3] = (Paths[3], Span(spans.ScriptsStart, spans.ScriptsEnd));
+        phases[4] = (Paths[4], NonNegative(Span(spans.NetworkStart, spans.NetworkEnd) - wait));
 
-        var bands = new (string Band, double Ms)[] { (ParallelWaitBand, waitMs) };
-        return new TickPhaseSample(tick, endUnixMs, frameMs, phases, bands);
+        var bands = new (string Band, TimeSpan Time)[] { (ParallelWaitBand, wait) };
+        return new TickPhaseSample(tick, endTime, frame, phases, bands);
     }
 
     internal void Publish(in TickPhaseSample sample) => TickPhases?.Invoke(sample);
 
-    private static double Ms(long stopwatchTicks) => stopwatchTicks * 1000.0 / Stopwatch.Frequency;
+    private static TimeSpan Span(long start, long end) => Stopwatch.GetElapsedTime(start, end);
 
     // Below zero is only reachable through rounding of a full subtraction; stopwatch deltas cannot go backwards.
-    private static double NonNegative(double value) => value > 0 ? value : 0;
+    private static TimeSpan NonNegative(TimeSpan value) => value > TimeSpan.Zero ? value : TimeSpan.Zero;
 }

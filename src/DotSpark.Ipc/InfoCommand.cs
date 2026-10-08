@@ -4,15 +4,15 @@ using Microsoft.Diagnostics.Runtime;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Runtime facts for a live process, read through ClrMD. Attaching suspends the target (that is what
-/// makes the module/type enumeration consistent), so this is an explicit command and never a side effect.</summary>
+// Runtime facts for a live process, read through ClrMD. Attaching suspends the target (that is what
+// makes the module/type enumeration consistent), so this is an explicit command and never a side effect.
 internal static class InfoCommand
 {
     public static int Run(string[] args)
     {
         int? pid = null;
         var reader = new ArgReader(args);
-        while (reader.TryNext(out var arg))
+        while (reader.Next() is { } arg)
         {
             switch (arg)
             {
@@ -25,9 +25,7 @@ internal static class InfoCommand
         }
 
         if (pid is not int targetPid || targetPid <= 0)
-        {
             throw new UsageException("info requires --pid <pid>");
-        }
 
         DataTarget target;
         try

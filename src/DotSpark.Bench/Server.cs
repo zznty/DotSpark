@@ -32,27 +32,15 @@ internal struct SimEntity
     public int Type;
 }
 
-/// <summary>Per-tick small object graph: deliberate allocation so the sampler sees GC churn on the tick thread.</summary>
-internal sealed class TickReport
+internal sealed class TickReport(long tick, int entityCount, int cells, int collisions, int dirty)
 {
-    public readonly long Tick;
-    public readonly int EntityCount;
-    public readonly int Cells;
-    public readonly int Collisions;
-    public readonly int Dirty;
-
-    public TickReport(long tick, int entityCount, int cells, int collisions, int dirty)
-    {
-        Tick = tick;
-        EntityCount = entityCount;
-        Cells = cells;
-        Collisions = collisions;
-        Dirty = dirty;
-    }
+    public readonly long Tick = tick;
+    public readonly int EntityCount = entityCount;
+    public readonly int Cells = cells;
+    public readonly int Collisions = collisions;
+    public readonly int Dirty = dirty;
 }
 
-/// <summary>Fixed-tick game loop and its world; the loop owns a dedicated thread and everything the
-/// collector observes is published through <see cref="BenchModule"/>.</summary>
 internal sealed class Server : IDisposable
 {
     private const float WorldSize = 256f;
@@ -97,9 +85,9 @@ internal sealed class Server : IDisposable
 
     public long TicksExecuted { get; private set; }
 
-    public double MaxTickMs { get; private set; }
+    public TimeSpan MaxTick { get; private set; }
 
-    public double TotalTickMs { get; private set; }
+    public TimeSpan TotalTickTime { get; private set; }
 
     public long MaxTickNumber { get; private set; }
 
@@ -129,42 +117,34 @@ internal sealed class Server : IDisposable
                 _spans.TickEnd = Stopwatch.GetTimestamp();
                 tick++;
 
-                var endUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var sample = TickPhaseTimeline.Create(tick, endUnixMs, in _spans);
+                var endTime = DateTimeOffset.UtcNow;
+                var sample = TickPhaseTimeline.Create(tick, endTime, in _spans);
                 var duration = sample.FrameMs;
                 TicksExecuted = tick;
-                TotalTickMs += duration;
-                if (duration > MaxTickMs)
+                TotalTickTime += duration;
+                if (duration > MaxTick)
                 {
-                    MaxTickMs = duration;
+                    MaxTick = duration;
                     MaxTickNumber = tick;
                 }
 
-                if (budgetMs > 0 && duration > budgetMs * 2)
-                {
-                    Console.WriteLine($"  tick {tick,6}: {duration,8:F1} ms");
-                }
+                if (budgetMs > 0 && duration > TimeSpan.FromMilliseconds(budgetMs * 2))
+                    Console.WriteLine($"  tick {tick,6}: {duration.TotalMilliseconds,8:F1} ms");
 
-                _module.PublishTick(tick, duration, endUnixMs, in sample);
+                _module.PublishTick(tick, duration, endTime, in sample);
                 _module.PublishWorld(WorldSnapshot(tick));
 
                 if (budgetTicks == 0)
-                {
                     continue;
-                }
 
                 next += budgetTicks;
                 var now = Stopwatch.GetTimestamp();
                 if (now > next + budgetTicks)
-                {
                     next = now + budgetTicks;
-                }
 
                 var remaining = next - now;
                 if (remaining > spinTicks)
-                {
                     Thread.Sleep((int)((remaining - spinTicks) * 1000 / Stopwatch.Frequency));
-                }
 
                 while (Stopwatch.GetTimestamp() < next)
                 {
@@ -180,9 +160,7 @@ internal sealed class Server : IDisposable
                 {
                     worker.Wait(TimeSpan.FromSeconds(2));
                 }
-                catch (AggregateException)
-                {
-                }
+                catch (AggregateException) {}
             }
         }
     }
@@ -216,17 +194,13 @@ internal sealed class Server : IDisposable
         {
             _entityIndex.Clear();
             for (var i = 0; i < _entities.Length; i++)
-            {
                 _entityIndex[_entities[i].Id] = i;
-            }
         }
 
         if (number % 50 == 0)
         {
             for (var i = 0; i < _entities.Length; i += 500)
-            {
                 _entities[i].Velocity = new Vec3((float)(_sink % 3) - 1f, 1f, -1f);
-            }
         }
 
         var report = new TickReport(number, _entities.Length, _cells.Count, collisions, _dirty.Count);
@@ -267,25 +241,17 @@ internal sealed class Server : IDisposable
                 ref var e = ref _entities[i];
                 e.Position += e.Velocity * dt;
                 if (e.Position.X < 0f || e.Position.X > WorldSize)
-                {
                     e.Velocity.X = -e.Velocity.X;
-                }
 
                 if (e.Position.Y < 0f || e.Position.Y > WorldSize)
-                {
                     e.Velocity.Y = -e.Velocity.Y;
-                }
 
                 if (e.Position.Z < 0f || e.Position.Z > WorldSize)
-                {
                     e.Velocity.Z = -e.Velocity.Z;
-                }
 
                 e.Health -= 0.01f;
                 if (e.Health < 0f)
-                {
                     e.Health = 100f;
-                }
             }
 
             return;
@@ -315,16 +281,12 @@ internal sealed class Server : IDisposable
         {
             var key = CellKey(_entities[i].Position);
             if (!_cells.TryGetValue(key, out var head))
-            {
                 continue;
-            }
 
             for (var j = head; j >= 0; j = _bucketNext[j])
             {
                 if (j == i)
-                {
                     continue;
-                }
 
                 var delta = _entities[i].Position + (_entities[j].Position * -1f);
                 if (delta.LengthSq < 1f)
@@ -367,7 +329,6 @@ internal sealed class Server : IDisposable
         }
     }
 
-    /// <summary>Burns <c>StallMs</c> of CPU inside a deep recursive chain (no sleeps) so the profiler gets a distinct hot subtree.</summary>
     private void Stall()
     {
         var budget = (long)(_options.StallMs / 1000.0 * Stopwatch.Frequency);
@@ -386,9 +347,7 @@ internal sealed class Server : IDisposable
         {
             acc += Math.Sqrt(i + 1) * 1.000001;
             if ((i & 15) == 0)
-            {
                 acc = Math.Max(acc, acc * 0.999999);
-            }
         }
 
         return depth <= 0 ? acc : acc + DeepChain(depth - 1, iterations, seed + depth);
@@ -397,26 +356,43 @@ internal sealed class Server : IDisposable
     private WorldInfo WorldSnapshot(long number)
     {
         var players = 1 + (int)(3 + 3 * Math.Sin(number / 60.0));
-        return new WorldInfo(players, _entities.Length, _entities.Length / 8, _entities.Length / 64 + 1);
+        var types = new Dictionary<string, int>(8);
+        var cells = new Dictionary<(int X, int Z), Dictionary<string, int>>();
+        foreach (var entity in _entities)
+        {
+            var name = $"type-{entity.Type}";
+            types[name] = types.TryGetValue(name, out var count) ? count + 1 : 1;
+            var cell = ((int)(entity.Position.X / 64), (int)(entity.Position.Z / 64));
+            if (!cells.TryGetValue(cell, out var counts))
+                cells[cell] = counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            counts[name] = counts.TryGetValue(name, out var cellCount) ? cellCount + 1 : 1;
+        }
+        var chunks = new List<ChunkInfo>(cells.Count);
+        foreach (var (cell, counts) in cells)
+        {
+            var total = 0;
+            foreach (var count in counts.Values)
+                total += count;
+            chunks.Add(new ChunkInfo(cell.X, cell.Z, total, counts));
+        }
+        return new WorldInfo(players, _entities.Length, _entities.Length / 8, chunks.Count, types, [], "bench", chunks);
     }
 
     public void Report()
     {
-        var average = TicksExecuted > 0 ? TotalTickMs / TicksExecuted : 0;
+        var average = TicksExecuted > 0 ? TotalTickTime / TicksExecuted : TimeSpan.Zero;
         Console.WriteLine($"ticks executed: {TicksExecuted}");
-        Console.WriteLine($"avg tick: {average:F2} ms");
-        Console.WriteLine($"max tick: {MaxTickMs:F1} ms (tick {MaxTickNumber})");
+        Console.WriteLine($"avg tick: {average.TotalMilliseconds:F2} ms");
+        Console.WriteLine($"max tick: {MaxTick.TotalMilliseconds:F1} ms (tick {MaxTickNumber})");
         Console.WriteLine($"stalled ticks: {StalledTicks}");
-        var withinBudget = StalledTicks == 0 || Math.Abs(MaxTickMs - _options.StallMs) <= _options.StallMs * 0.15;
+        var withinBudget = StalledTicks == 0 || Math.Abs(MaxTick.TotalMilliseconds - _options.StallMs) <= _options.StallMs * 0.15;
         Console.WriteLine($"max tick within 15% of stall {_options.StallMs} ms: {withinBudget}");
     }
 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
             return;
-        }
 
         _cts.Cancel();
         foreach (var worker in _workers)
@@ -425,9 +401,7 @@ internal sealed class Server : IDisposable
             {
                 worker.Wait(TimeSpan.FromSeconds(1));
             }
-            catch (AggregateException)
-            {
-            }
+            catch (AggregateException) {}
         }
 
         _cts.Dispose();

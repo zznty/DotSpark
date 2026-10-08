@@ -1,6 +1,5 @@
 namespace DotSpark.Symbolication;
 
-/// <summary>The first resolver that produces a name wins; a throwing resolver falls through, and an exhausted chain ends with <see cref="SymbolResult.Unknown"/>.</summary>
 public sealed class SymbolResolverChain
 {
     private ISymbolResolver[] _resolvers;

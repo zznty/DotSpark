@@ -1,28 +1,20 @@
 namespace DotSpark.Ipc;
 
-/// <summary>A heap histogram could not be produced; <see cref="Permission"/> marks an OS refusal of access to the target.</summary>
 internal sealed class HeapAnalysisException(string message, bool permission = false) : Exception(message)
 {
     public bool Permission { get; } = permission;
 }
 
-/// <summary>Flat per-type histogram. Entries must already be ranked (bytes desc, instances desc, type
-/// ordinal): <c>SparkDataBuilders.BuildHeap</c> assigns <c>order</c> from stream position.</summary>
 internal sealed class HeapHistogram
 {
     public required IReadOnlyList<(string Type, int Instances, long Bytes)> Entries { get; init; }
 
-    /// <summary>Objects walked, including any dropped by the entry cap.</summary>
     public required long ObjectCount { get; init; }
 
-    /// <summary>Summed shallow size of every walked object, before the cap.</summary>
     public required long TotalBytes { get; init; }
 
-    /// <summary>Distinct type names seen, before the cap.</summary>
     public required int TypeCount { get; init; }
 
-    /// <summary>True when ClrMD reported the GC structures as not valid for traversal (the heap was being
-    /// mutated): the walk still runs, but the numbers can be inconsistent.</summary>
     public bool GcStateInvalid { get; init; }
 }
 
@@ -35,9 +27,7 @@ internal sealed class HistogramBuilder
     public void Add(string type, long count, long bytes)
     {
         if (count <= 0)
-        {
             return;
-        }
 
         ref var slot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_byName, type, out _);
         slot.Count += count;
@@ -46,22 +36,19 @@ internal sealed class HistogramBuilder
         _bytes += bytes;
     }
 
+    // Entries are ranked (bytes desc, instances desc, type ordinal): BuildHeap assigns order from stream position.
     public HeapHistogram Build(int maxEntries, bool gcStateValid = true)
     {
         var ranked = new (string Type, long Count, long Bytes)[_byName.Count];
         var i = 0;
         foreach (var (name, value) in _byName)
-        {
             ranked[i++] = (name, value.Count, value.Bytes);
-        }
 
         Array.Sort(ranked, static (a, b) =>
         {
             var byBytes = b.Bytes.CompareTo(a.Bytes);
             if (byBytes != 0)
-            {
                 return byBytes;
-            }
 
             var byCount = b.Count.CompareTo(a.Count);
             return byCount != 0 ? byCount : string.CompareOrdinal(a.Type, b.Type);

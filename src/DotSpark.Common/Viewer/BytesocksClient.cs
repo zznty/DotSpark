@@ -6,8 +6,8 @@ using System.Text.Unicode;
 
 namespace DotSpark.Viewer;
 
-/// <summary>bytesocks client. Channels come from <c>GET /create</c>; messages are forwarded verbatim to every other socket
-/// (no echo). Frame type is not trustworthy: the server re-sends raw payload bytes, so payloads are always base64 ASCII text.</summary>
+// bytesocks: channels come from GET /create; messages are forwarded verbatim to every other socket
+// (no echo). Frame type is not trustworthy: the server re-sends raw payload bytes, so payloads are always base64 ASCII text.
 public interface IViewerTransport : IAsyncDisposable
 {
     string ChannelId { get; }
@@ -51,9 +51,7 @@ public sealed class BytesocksClient : IViewerTransport
         response.EnsureSuccessStatusCode();
         var location = response.Headers.Location?.ToString();
         if (!string.IsNullOrEmpty(location))
-        {
             return location.TrimStart('/');
-        }
 
         var body = await response.Content.ReadAsStringAsync(token).ConfigureAwait(false);
         var key = ExtractKey(body);
@@ -64,21 +62,15 @@ public sealed class BytesocksClient : IViewerTransport
     {
         var marker = json.IndexOf("\"key\"", StringComparison.Ordinal);
         if (marker < 0)
-        {
             return null;
-        }
 
         var colon = json.IndexOf(':', marker);
         if (colon < 0)
-        {
             return null;
-        }
 
         var start = json.IndexOf('"', colon + 1);
         if (start < 0)
-        {
             return null;
-        }
 
         var end = json.IndexOf('"', start + 1);
         return end < 0 ? null : json[(start + 1)..end];
@@ -123,9 +115,7 @@ public sealed class BytesocksClient : IViewerTransport
             {
                 var result = await _socket.ReceiveAsync(buffer, token).ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
-                {
                     break;
-                }
 
                 accumulated.Write(buffer, 0, result.Count);
                 if (accumulated.Length > MaxFrameBytes)
@@ -136,9 +126,7 @@ public sealed class BytesocksClient : IViewerTransport
                 }
 
                 if (!result.EndOfMessage)
-                {
                     continue;
-                }
 
                 var frame = accumulated.GetBuffer().AsSpan(0, (int)accumulated.Length);
                 var text = DecodeFrame(frame);
@@ -171,23 +159,17 @@ public sealed class BytesocksClient : IViewerTransport
         }
     }
 
-    /// <summary>Payloads are base64 ASCII regardless of frame type; binary frames carry the same bytes.</summary>
+    // Payloads are base64 ASCII regardless of frame type; binary frames carry the same bytes.
     public static string? DecodeFrame(ReadOnlySpan<byte> frame)
     {
         if (frame.Length == 0)
-        {
             return null;
-        }
 
         if (frame.Length >= 2 && frame[0] == (byte)'{')
-        {
             return Encoding.UTF8.GetString(frame);
-        }
 
         if (Utf8.IsValid(frame))
-        {
             return Encoding.UTF8.GetString(frame);
-        }
 
         return Base64Url.EncodeToString(frame);
     }
@@ -195,9 +177,7 @@ public sealed class BytesocksClient : IViewerTransport
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
             return;
-        }
 
         _receiveCts?.Cancel();
         try

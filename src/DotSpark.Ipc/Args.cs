@@ -1,37 +1,17 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Malformed command line; the commands' entry points map it to exit code 2.</summary>
 internal sealed class UsageException(string message) : Exception(message);
 
 internal sealed class ArgReader(string[] args)
 {
-    private readonly string[] _args = args;
     private int _index;
 
-    public bool TryNext([NotNullWhen(true)] out string? arg)
-    {
-        if (_index >= _args.Length)
-        {
-            arg = null;
-            return false;
-        }
+    public string? Next() => _index >= args.Length ? null : args[_index++];
 
-        arg = _args[_index++];
-        return true;
-    }
-
-    public string Value(string option)
-    {
-        if (_index >= _args.Length)
-        {
-            throw new UsageException($"missing value for {option}");
-        }
-
-        return _args[_index++];
-    }
+    public string Value(string option) =>
+        _index >= args.Length ? throw new UsageException($"missing value for {option}") : args[_index++];
 
     public static int Int(string text, string option) =>
         int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)

@@ -2,56 +2,41 @@ using DotSpark.Game;
 
 namespace DotSpark.Collection;
 
-/// <summary>spark's "only ticks over" filter: samples that do not fall inside a tick whose duration exceeded the
-/// threshold are dropped before aggregation; with no threshold every sample is accepted.</summary>
-public sealed class TickFilter
+public sealed class TickFilter(TimeSpan threshold)
 {
-    private readonly long _thresholdMs;
-    private readonly Queue<(long Start, long End)> _exceeded = new();
+    private readonly Queue<(DateTimeOffset Start, DateTimeOffset End)> _exceeded = new();
     private readonly object _lock = new();
 
-    public TickFilter(long thresholdMs) => _thresholdMs = thresholdMs;
-
-    public bool Enabled => _thresholdMs > 0;
+    public bool Enabled => threshold > TimeSpan.Zero;
 
     public int IncludedTicks { get; private set; }
 
     public void OnTick(in TickRecord tick)
     {
-        if (!Enabled || tick.DurationMs <= _thresholdMs)
-        {
+        if (!Enabled || tick.Duration <= threshold)
             return;
-        }
 
         lock (_lock)
         {
-            _exceeded.Enqueue((tick.EndUnixMs - (long)tick.DurationMs, tick.EndUnixMs));
+            _exceeded.Enqueue((tick.EndTime - tick.Duration, tick.EndTime));
             IncludedTicks++;
         }
     }
 
-    public bool Accept(long unixMs)
+    public bool Accept(DateTimeOffset time)
     {
         if (!Enabled)
-        {
             return true;
-        }
 
         lock (_lock)
         {
             while (_exceeded.Count > 0)
             {
                 var (start, end) = _exceeded.Peek();
-                if (unixMs < start)
-                {
+                if (time < start)
                     return false;
-                }
-
-                if (unixMs <= end)
-                {
+                if (time <= end)
                     return true;
-                }
-
                 _exceeded.Dequeue();
             }
 

@@ -3,7 +3,7 @@ using System.Text;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>Resolves native addresses with an ELF module's <c>.dynsym</c>/<c>.symtab</c>, cached per file path; <see cref="TryResolve"/> never blocks or throws.</summary>
+// Native symbols via the ELF .dynsym/.symtab tables, cached per file path.
 public sealed class ElfSymbolResolver : ISymbolResolver
 {
     // a hit further below the sampled address than this is treated as a gap, not a symbol
@@ -172,7 +172,7 @@ public sealed class ElfSymbolResolver : ISymbolResolver
             System.IO.Path.GetFileName(path));
     }
 
-    /// <summary>Reads a symbol table section of <paramref name="sectionType"/> (2 = SHT_SYMTAB, 11 = SHT_DYNSYM) via its <c>sh_link</c> string table.</summary>
+    // SHT_SYMTAB = 2, SHT_DYNSYM = 11, each resolved through its sh_link string table.
     private static List<Symbol>? ReadSymbols(
         ReadOnlySpan<byte> data,
         ulong shoff,

@@ -1,5 +1,6 @@
 using CringePlugins.Abstractions;
 using CringePlugins.Config;
+using DotSpark.Sampling;
 using Microsoft.Extensions.DependencyInjection;
 using NLog;
 using Sandbox.Game.World;
@@ -11,18 +12,22 @@ public sealed class Plugin : IPluginWithServices
     private static readonly Logger Log = LogManager.GetCurrentClassLogger();
 
     private ConfigReference<SeConfig> _config = null!;
-    private Profiler? _profiler;
-    private LiveChannel? _live;
+    internal Profiler? Profiler;
+    internal LiveChannel? Live;
+    internal SeGameAdapter? Adapter;
+    internal PingStatistics? Pings;
     private IPluginContext _context = null!;
+    internal static Plugin Instance = null!;
 
     public static void RegisterServices(IServiceCollection services) {}
 
     public void Init(IPluginContext context)
     {
+        Instance = this;
         _context = context;
         _config = context.GetRequiredService<ConfigHandler>().RegisterConfig("dotspark", SeConfig.Default);
-        
-        MySession.BeforeLoading += OnSessionReady;
+
+        OnSessionReady();
     }
 
     private void OnSessionReady()
@@ -30,11 +35,14 @@ public sealed class Plugin : IPluginWithServices
         try
         {
             var adapter = new SeGameAdapter(_context);
+            Adapter = adapter;
+            Pings = new PingStatistics(adapter.PollPings);
+            SeTimelinePatches.Apply(adapter.Timeline);
             var dir = Directory.CreateDirectory("dotspark");
-            _profiler = new Profiler(adapter, _config, dir.FullName);
-            _live = new LiveChannel(_profiler);
+            Profiler = new Profiler(adapter, _config, dir.FullName);
+            Live = new LiveChannel(Profiler);
             Log.Info("dotspark ready, artifacts in {Dir}", dir);
-            _profiler.AttachBackground();
+            Profiler.AttachBackground();
         }
         catch (Exception e)
         {
@@ -46,17 +54,27 @@ public sealed class Plugin : IPluginWithServices
     {
         try
         {
-            _live?.PublishIfDue();
+            Live?.PublishIfDue();
         }
         catch (Exception e)
         {
             Log.Warn(e, "dotspark live publish failed");
         }
+
+        try
+        {
+            Pings?.PollIfDue(DateTimeOffset.UtcNow);
+        }
+        catch (Exception e)
+        {
+            Log.Warn(e, "dotspark ping poll failed");
+        }
     }
 
     public void Dispose()
     {
-        _profiler?.Dispose();
+        SeTimelinePatches.Remove();
+        Profiler?.Dispose();
         _config?.Dispose();
     }
 }

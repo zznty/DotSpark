@@ -2,8 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace DotSpark.Sampling;
 
-/// <summary>Thread grouping compatible with spark: BY_POOL strips a trailing numeric suffix and appends the
-/// distinct-thread count, AS_ONE folds everything into "root", BY_NAME keeps the raw name.</summary>
+// Spark-compatible grouping: ByPool strips a trailing numeric suffix, AsOne folds to "root".
 public sealed partial class ThreadGrouper
 {
     private readonly Dictionary<string, string> _groupByThread = [];
@@ -36,9 +35,7 @@ public sealed partial class ThreadGrouper
     public string Label(string group)
     {
         if (Kind == ThreadGroupingKind.ByName)
-        {
             return group;
-        }
 
         var count = _seen.TryGetValue(group, out var set) ? Math.Max(1, set.Count) : 1;
         return Label(group, count);

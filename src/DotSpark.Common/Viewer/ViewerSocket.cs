@@ -1,23 +1,24 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using DotSpark.Spark.Proto;
 using Google.Protobuf;
 
 namespace DotSpark.Viewer;
 
-/// <summary>Server side of the spark viewer socket. The viewer (spark-viewer/src/viewer/common/ws) expects text frames carrying
-/// base64 of <c>RawPacket{version=1, signature, message}</c> signed RSASSA-PKCS1-v1_5/SHA-256 over the channel public key from the
-/// SamplerData SocketChannelInfo; it answers ClientPing/ClientConnect with signatures we verify once trusted.</summary>
+// Server side of the spark viewer socket (spark-viewer/src/viewer/common/ws): text frames carry
+// base64 of RawPacket{version=1, signature, message} signed RSASSA-PKCS1-v1_5/SHA-256 over the channel
+// public key from the SamplerData SocketChannelInfo; ClientPing/ClientConnect answers carry signatures verified once trusted.
 public sealed class ViewerSocket : IAsyncDisposable
 {
     public const int ProtocolVersion = 1;
     public const int StatisticsIntervalSeconds = 10;
 
-    private static readonly long InitialTimeoutMs = 60_000;
-    private static readonly long EstablishedTimeoutMs = 30_000;
+    private static readonly TimeSpan InitialTimeout = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan EstablishedTimeout = TimeSpan.FromSeconds(30);
 
     private readonly IViewerTransport _socket;
     private readonly TrustedKeyStore _keys;
-    private readonly long _openedAt = Environment.TickCount64;
+    private readonly long _openedAt = Stopwatch.GetTimestamp();
     private long _lastPing;
     private volatile bool _closed;
     private string? _lastPayloadId;
@@ -46,12 +47,10 @@ public sealed class ViewerSocket : IAsyncDisposable
     public bool ShouldClose()
     {
         if (_closed)
-        {
             return true;
-        }
 
-        var now = Environment.TickCount64;
-        if (now - _openedAt > InitialTimeoutMs && now - _lastPing > EstablishedTimeoutMs)
+        var now = Stopwatch.GetTimestamp();
+        if (Stopwatch.GetElapsedTime(_openedAt, now) > InitialTimeout && Stopwatch.GetElapsedTime(_lastPing, now) > EstablishedTimeout)
         {
             Close();
             return true;
@@ -62,15 +61,14 @@ public sealed class ViewerSocket : IAsyncDisposable
 
     public void TrustClient(string clientId)
     {
-        if (_keys.TrustPending(clientId))
+        if (!_keys.TrustPending(clientId))
+            return;
+        ClientTrusted?.Invoke(clientId);
+        Send(writer => writer.ServerConnectResponse = new ServerConnectResponse
         {
-            ClientTrusted?.Invoke(clientId);
-            Send(writer => writer.ServerConnectResponse = new ServerConnectResponse
-            {
-                ClientId = clientId,
-                State = ServerConnectResponse.Types.State.Accepted
-            });
-        }
+            ClientId = clientId,
+            State = ServerConnectResponse.Types.State.Accepted
+        });
     }
 
     public async Task SendSamplerUpdateAsync(string payloadId, CancellationToken token = default)
@@ -101,9 +99,7 @@ public sealed class ViewerSocket : IAsyncDisposable
         }
 
         if (packet.Version != ProtocolVersion)
-        {
             return;
-        }
 
         var verified = false;
         RSA? clientKey = null;
@@ -136,7 +132,7 @@ public sealed class ViewerSocket : IAsyncDisposable
         switch (wrapper.PacketCase)
         {
             case PacketWrapper.PacketOneofCase.ClientPing:
-                _lastPing = Environment.TickCount64;
+                _lastPing = Stopwatch.GetTimestamp();
                 Send(writer => writer.ServerPong = new ServerPong { Ok = !_closed, Data = wrapper.ClientPing.Data });
                 break;
             case PacketWrapper.PacketOneofCase.ClientConnect:
@@ -150,11 +146,9 @@ public sealed class ViewerSocket : IAsyncDisposable
     private void OnClientConnect(ClientConnect connect, bool verified, RSA? clientKey)
     {
         if (clientKey is null)
-        {
             return;
-        }
 
-        _lastPing = Environment.TickCount64;
+        _lastPing = Stopwatch.GetTimestamp();
         var response = new ServerConnectResponse
         {
             ClientId = connect.ClientId,
@@ -166,18 +160,12 @@ public sealed class ViewerSocket : IAsyncDisposable
         };
 
         if (_lastPayloadId is not null)
-        {
             response.LastPayloadId = _lastPayloadId;
-        }
 
         if (_closed)
-        {
             response.State = ServerConnectResponse.Types.State.Rejected;
-        }
         else if (verified)
-        {
             response.State = ServerConnectResponse.Types.State.Accepted;
-        }
         else
         {
             response.State = ServerConnectResponse.Types.State.Untrusted;
@@ -188,13 +176,8 @@ public sealed class ViewerSocket : IAsyncDisposable
         ClientConnected?.Invoke(connect.ClientId);
     }
 
-    private void Send(Action<PacketWrapper> mutate)
-    {
-        var wrapper = new PacketWrapper();
-        mutate(wrapper);
+    private void Send(Action<PacketWrapper> mutate) =>
         SendAsync(mutate, CancellationToken.None).GetAwaiter().GetResult();
-        GC.KeepAlive(wrapper);
-    }
 
     private async Task SendAsync(Action<PacketWrapper> mutate, CancellationToken token)
     {
@@ -222,9 +205,7 @@ public sealed class ViewerSocket : IAsyncDisposable
     public void Close()
     {
         if (_closed)
-        {
             return;
-        }
 
         _closed = true;
         try
@@ -244,7 +225,7 @@ public sealed class ViewerSocket : IAsyncDisposable
         }
     }
 
-    /// <summary>The socket closes the session; it does not own the transport (LiveSession disposes it once).</summary>
+    // The socket closes the session; it does not own the transport (LiveSession disposes it once).
     public ValueTask DisposeAsync()
     {
         Close();

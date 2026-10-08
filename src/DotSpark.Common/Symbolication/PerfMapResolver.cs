@@ -2,7 +2,7 @@ using System.Globalization;
 
 namespace DotSpark.Symbolication;
 
-/// <summary>Symbols the CoreCLR JIT appends to <c>/tmp/perf-{pid}.map</c> (lines: <c>hex-start hex-size name</c>); <see cref="Refresh"/> re-reads and republishes a sorted table.</summary>
+// CoreCLR JIT symbols from /tmp/perf-{pid}.map lines of "hex-start hex-size name".
 public sealed class PerfMapResolver : ISymbolResolver
 {
     private readonly string _path;
@@ -111,7 +111,7 @@ public sealed class PerfMapResolver : ISymbolResolver
         return true;
     }
 
-    /// <summary>Parses <c>[Assembly] Ns.Type::Method(sig)</c>, tolerating GetFullMethodInfo's return-type prefix and the <c>[Tier]</c> suffix (PerfMapShowOptimizationTiers).</summary>
+    // Parses "[Assembly] Ns.Type::Method(sig)", tolerating a return-type prefix and a trailing [Tier] marker.
     private static bool TryParseManaged(
         string symbol,
         out string module,
@@ -186,7 +186,7 @@ public sealed class PerfMapResolver : ISymbolResolver
         return methodName.Length > 0;
     }
 
-    /// <summary>Drops a trailing rejit/optimization marker such as <c>[OptimizedTier1OSR]</c> or <c>[QuickJitted]</c>.</summary>
+    // Drops a trailing [Tier] marker such as [OptimizedTier1OSR] or [QuickJitted].
     private static ReadOnlySpan<char> StripTierSuffix(ReadOnlySpan<char> text)
     {
         if (text.Length < 3 || text[^1] != ']')

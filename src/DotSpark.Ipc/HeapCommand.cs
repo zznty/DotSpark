@@ -6,7 +6,6 @@ using Google.Protobuf;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Produces a spark <c>.sparkheap</c> (HeapData protobuf) from a live process, a <c>.gcdump</c> or a core/minidump.</summary>
 internal static class HeapCommand
 {
     public static int Run(string[] args)
@@ -15,9 +14,10 @@ internal static class HeapCommand
         string? gcdump = null;
         string? dump = null;
         var outDir = Environment.CurrentDirectory;
+        var timeoutSeconds = 30;
 
         var reader = new ArgReader(args);
-        while (reader.TryNext(out var arg))
+        while (reader.Next() is { } arg)
         {
             switch (arg)
             {
@@ -33,6 +33,9 @@ internal static class HeapCommand
                 case "--out":
                     outDir = reader.Value(arg);
                     break;
+                case "--timeout":
+                    timeoutSeconds = ArgReader.Int(reader.Value(arg), arg);
+                    break;
                 default:
                     throw new UsageException($"unknown option: {arg}");
             }
@@ -40,9 +43,7 @@ internal static class HeapCommand
 
         var sources = (pid.HasValue ? 1 : 0) + (gcdump is not null ? 1 : 0) + (dump is not null ? 1 : 0);
         if (sources != 1)
-        {
             throw new UsageException("heap requires exactly one of --pid <pid>, --gcdump <file> or --dump <file>");
-        }
 
         HeapHistogram histogram;
         string source;
@@ -55,21 +56,19 @@ internal static class HeapCommand
             if (pid is int targetPid)
             {
                 if (targetPid <= 0)
-                {
                     throw new UsageException("--pid must be positive");
-                }
 
                 label = targetPid.ToString(CultureInfo.InvariantCulture);
-                source = "clrmd-live";
-                histogram = ClrMdHeap.CollectLive(targetPid, out pauseMs, out runtimeVersion);
+                source = GcDumpReader.Source;
+                Console.WriteLine($"collecting a heap dump from pid {targetPid} (this triggers a full blocking GC)...");
+                histogram = GcDumpReader.Collect(targetPid, TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)));
+                runtimeVersion = string.Empty;
             }
             else
             {
                 var path = (gcdump ?? dump)!;
                 if (!File.Exists(path))
-                {
                     throw new HeapAnalysisException($"file not found: {path}");
-                }
 
                 label = Path.GetFileNameWithoutExtension(path);
                 if (GcDumpReader.IsGcDumpFile(path))
@@ -151,22 +150,14 @@ internal static class HeapCommand
         }
 
         Console.WriteLine($"heap source  : {source}{(pid is int p ? $" (pid {p})" : $" ({label})")}");
-        if (source == GcDumpReader.Source && GcDumpReader.ToolVersion.Length > 0)
-        {
-            Console.WriteLine($"heap reader  : dotnet-gcdump {GcDumpReader.ToolVersion}");
-        }
         if (runtimeVersion.Length > 0)
-        {
             Console.WriteLine($"runtime      : .NET {runtimeVersion}");
-        }
 
         Console.WriteLine($"objects      : {histogram.ObjectCount}");
         Console.WriteLine($"heap bytes   : {histogram.TotalBytes} ({histogram.TotalBytes / 1024.0 / 1024.0:F1} MiB)");
         Console.WriteLine($"types        : {histogram.TypeCount} (cap {ClrMdHeap.MaxEntries}{(histogram.TypeCount > ClrMdHeap.MaxEntries ? ", truncated" : string.Empty)})");
         if (pauseMs > 0)
-        {
             Console.WriteLine($"target pause : {pauseMs} ms");
-        }
 
         Console.WriteLine($"heap file    : {outPath} ({new FileInfo(outPath).Length / 1024} KiB, {histogram.Entries.Count} entries)");
         return Program.ExitOk;
@@ -175,9 +166,7 @@ internal static class HeapCommand
     private static (string? ProcessName, long UptimeSeconds) ProcessFacts(int? pid)
     {
         if (pid is not int id)
-        {
             return (null, 0);
-        }
 
         try
         {

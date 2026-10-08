@@ -3,38 +3,12 @@ using Microsoft.Diagnostics.Runtime;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Heap histograms from ClrMD, of a live process (<c>AttachToProcess</c>, which pauses the target) or
-/// an offline dump (<c>LoadDump</c>: minidump / ELF core / Mach-O core). Objects are grouped by
-/// <see cref="ClrType"/> identity while walking and only materialised as names at the end, so same-named types
-/// cannot collide mid-walk.</summary>
+// Heap histograms from ClrMD of an offline dump (LoadDump: minidump / ELF core / Mach-O core).
+// Objects are grouped by ClrType identity while walking and only materialised as names at the
+// end, so same-named types cannot collide mid-walk.
 internal static class ClrMdHeap
 {
     public const int MaxEntries = 10_000;
-
-    public static HeapHistogram CollectLive(int pid, out long pauseMs, out string runtimeVersion)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        DataTarget target;
-        try
-        {
-            target = DataTarget.AttachToProcess(pid, suspend: true);
-        }
-        catch (Exception ex)
-        {
-            throw new HeapAnalysisException(
-                $"could not attach to pid {pid}: {AttachCommand.Flatten(ex)}",
-                AttachCommand.IsPermissionFailure(ex));
-        }
-
-        using (target)
-        {
-            var runtime = OpenRuntime(target, $"pid {pid}");
-            runtimeVersion = DescribeRuntimeVersion(runtime);
-            var histogram = WalkOrThrow(runtime, $"heap walk of pid {pid} failed (the target may have exited)");
-            pauseMs = stopwatch.ElapsedMilliseconds;
-            return histogram;
-        }
-    }
 
     public static HeapHistogram CollectDump(string path, out string runtimeVersion)
     {
@@ -72,15 +46,13 @@ internal static class ClrMdHeap
         }
     }
 
-    /// <summary>ClrMD's sentinel when the runtime version could not be read from the image (common on Linux).</summary>
+    // ClrMD's sentinel when the runtime version could not be read from the image (common on Linux).
     private static readonly Version UnknownRuntimeVersion = new(42, 42, 42, 42424);
 
     internal static ClrRuntime OpenRuntime(DataTarget target, string label)
     {
         if (target.ClrVersions.Length == 0)
-        {
             throw new HeapAnalysisException($"no managed runtime in {label} (NativeAOT or native process)");
-        }
 
         var clr = target.ClrVersions[0];
         try
@@ -94,23 +66,19 @@ internal static class ClrMdHeap
         }
     }
 
-    /// <summary>Runtime version for storage/display; falls back to the shared framework directory name (<c>.../Microsoft.NETCore.App/10.0.0/libcoreclr.so</c>) when ClrMD cannot read it.</summary>
+    // Falls back to the shared framework directory name (.../Microsoft.NETCore.App/10.0.0/libcoreclr.so) when ClrMD cannot read it.
     internal static string DescribeRuntimeVersion(ClrRuntime runtime)
     {
         var clr = runtime.ClrInfo;
         if (clr.Version != UnknownRuntimeVersion && clr.Version.Major != 0)
-        {
             return clr.Version.ToString();
-        }
 
         var fileName = clr.ModuleInfo?.FileName;
         if (!string.IsNullOrEmpty(fileName))
         {
             var directory = Path.GetFileName(Path.GetDirectoryName(fileName) ?? string.Empty);
             if (Version.TryParse(directory, out var fromPath))
-            {
                 return fromPath.ToString();
-            }
         }
 
         return "unknown";
@@ -127,15 +95,11 @@ internal static class ClrMdHeap
             foreach (var obj in heap.EnumerateObjects())
             {
                 if (!obj.IsValid || obj.IsFree)
-                {
                     continue;
-                }
 
                 var type = obj.Type;
                 if (type is null)
-                {
                     continue;
-                }
 
                 ref var slot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(perType, type, out _);
                 slot.Count++;

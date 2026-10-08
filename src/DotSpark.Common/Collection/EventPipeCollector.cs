@@ -11,46 +11,33 @@ using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 
 namespace DotSpark.Collection;
 
-/// <summary>EventPipe session over the diagnostics IPC: the CLR sample profiler, the runtime provider (GC/JIT/loader
-/// metadata) and the System.Runtime counters.</summary>
-/// <remarks>Sample profiler events (`ThreadSample`) carry only the sample kind: .NET 10 delivers no `ThreadStackWalk`
-/// events at all, so frames come from the EventPipe stack blocks attached to the sample, reachable only through the
-/// TraceLog stack cache (`ev.CallStack()`), and the walk is leaf-first. A sample's weight is the measured delta since
-/// that thread's previous sample, with the configured interval used for the first.</remarks>
-public sealed class EventPipeCollector : IDisposable
+// ThreadSample events carry only the sample kind; stacks are EventPipe stack blocks reachable
+// only through the TraceLog cache (ev.CallStack()), and the walk is leaf-first.
+public sealed class EventPipeCollector(CollectionContext context) : IDisposable
 {
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(5);
 
-    private readonly CollectionContext _context;
-    private readonly ThreadGrouper _grouper;
+    private readonly ThreadGrouper _grouper = new((ThreadGroupingKind)(int)context.Options.Grouping);
     private readonly Dictionary<int, long> _lastSampleMs = [];
     private readonly object _gate = new();
 
     private DiagnosticsClient? _client;
     private EventPipeSession? _session;
     private Task? _reader;
-    private long _startUnixMs;
-    private long _suspendEeStartUnixMs;
-    private int _lastSampledThread;
-    private long _lastSampleUnixMs;
-
-    public EventPipeCollector(CollectionContext context)
-    {
-        _context = context;
-        _grouper = new ThreadGrouper((ThreadGroupingKind)(int)context.Options.Grouping);
-    }
+    private DateTimeOffset _startTime;
+    private DateTimeOffset _suspendEeStart;
 
     public bool IsRunning => _session is not null;
+
+    public string LastError { get; private set; } = string.Empty;
 
     public void Start()
     {
         if (_session is not null)
-        {
             return;
-        }
 
-        _startUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        _client = new DiagnosticsClient(_context.Pid);
+        _startTime = DateTimeOffset.UtcNow;
+        _client = new DiagnosticsClient(context.Pid);
 
         var providers = new[]
         {
@@ -72,7 +59,7 @@ public sealed class EventPipeCollector : IDisposable
                 new Dictionary<string, string> { ["EventCounterIntervalSec"] = "10" })
         };
 
-        // RequestStackwalk must be explicit: the legacy overload passes false and yields stack-less ThreadSample events.
+        // RequestStackwalk must be explicit: the legacy overload passes false and yields stack-less samples.
         _session = _client.StartEventPipeSession(new EventPipeSessionConfiguration(
             providers,
             circularBufferSizeMB: 256,
@@ -85,9 +72,7 @@ public sealed class EventPipeCollector : IDisposable
     {
         var session = _session;
         if (session is null)
-        {
             return;
-        }
 
         try
         {
@@ -123,9 +108,9 @@ public sealed class EventPipeCollector : IDisposable
             log.Clr.GCSuspendEEStart += OnGcSuspendEeStart;
             log.Clr.GCRestartEEStop += OnGcRestartEeStop;
             log.Clr.GCHeapStats += OnGcHeapStats;
+            // MethodLoadVerbose needs EventLevel.Verbose; zero events at Informational.
             log.Clr.MethodLoadVerbose += OnMethodLoad;
             log.Clr.MethodDCStartVerboseV2 += OnMethodLoad;
-            log.Clr.GCAllocationTick += OnAllocationTick;
             log.Dynamic.All += OnDynamic;
 
             log.Process();
@@ -136,19 +121,14 @@ public sealed class EventPipeCollector : IDisposable
         }
     }
 
-    public string LastError { get; private set; } = string.Empty;
-
     private void OnThreadSample(ClrThreadSampleTraceData data)
     {
         var tid = data.Thread()?.ThreadID ?? data.ThreadID;
-        var unixMs = _startUnixMs + (long)data.TimeStampRelativeMSec;
-        _lastSampledThread = tid;
-        _lastSampleUnixMs = unixMs;
+        var unixMs = _startTime.ToUnixTimeMilliseconds() + (long)data.TimeStampRelativeMSec;
 
-        var stack = data.CallStack();
-        if (stack is null)
+        if (data.CallStack() is not { } stack)
         {
-            Interlocked.Increment(ref _context.DroppedSamples);
+            Interlocked.Increment(ref context.DroppedSamples);
             return;
         }
 
@@ -157,28 +137,22 @@ public sealed class EventPipeCollector : IDisposable
         {
             var address = cursor.CodeAddress;
             if (address is null)
-            {
                 continue;
-            }
-
-            var frame = FrameFor(address);
-            if (frame is { } known)
-            {
+            if (FrameFor(address) is { } known)
                 frames.Add(known);
-            }
         }
 
         if (frames.Count == 0)
         {
-            Interlocked.Increment(ref _context.DroppedSamples);
+            Interlocked.Increment(ref context.DroppedSamples);
             return;
         }
 
         Emit(tid, unixMs, frames);
     }
 
-    /// <summary>TraceLog already resolved rundown/JIT ranges into names; the resolver chain covers what it
-    /// leaves as a bare address (native frames, dynamic code).</summary>
+    // TraceLog already resolved rundown/JIT ranges into names; the resolver chain covers what it
+    // leaves as a bare address (native frames, dynamic code).
     private Frame? FrameFor(TraceCodeAddress address)
     {
         var full = address.FullMethodName;
@@ -188,25 +162,24 @@ public sealed class EventPipeCollector : IDisposable
             var body = full;
             var bang = full.LastIndexOf('!');
             if (bang > 0 && full.IndexOf('!') == bang)
-            {
                 body = full[(bang + 1)..];
-            }
 
             var paren = body.IndexOf('(');
             var bare = paren > 0 ? body[..paren] : body;
             var dot = bare.LastIndexOf('.');
-            var className = dot > 0 ? bare[..dot] : string.Empty;
-            var methodName = dot > 0 ? bare[(dot + 1)..] : bare;
-            var kind = address.Method is not null ? FrameCategory.Managed : FrameCategory.Native;
-            return new Frame(module, className, methodName, paren > 0 ? body[paren..] : null, -1, kind);
+            return new Frame(
+                module,
+                dot > 0 ? bare[..dot] : string.Empty,
+                dot > 0 ? bare[(dot + 1)..] : bare,
+                paren > 0 ? body[paren..] : null,
+                -1,
+                address.Method is not null ? FrameCategory.Managed : FrameCategory.Native);
         }
 
-        var query = new SymbolQuery((nuint)address.Address, 0, address.ModuleFilePath, _context.Pid);
-        var resolved = _context.Resolvers.Resolve(in query);
+        var query = new SymbolQuery((nuint)address.Address, 0, address.ModuleFilePath, context.Pid);
+        var resolved = context.Resolvers.Resolve(in query);
         if (resolved.Kind == SymbolKind.Unknown && resolved.MethodName.StartsWith("0x", StringComparison.Ordinal))
-        {
             return null;
-        }
 
         return new Frame(
             resolved.Module,
@@ -219,9 +192,9 @@ public sealed class EventPipeCollector : IDisposable
 
     private void Emit(int tid, long unixMs, List<Frame> frames)
     {
-        if (!_context.TickFilter.Accept(unixMs))
+        if (!context.TickFilter.Accept(DateTimeOffset.FromUnixTimeMilliseconds(unixMs)))
         {
-            Interlocked.Increment(ref _context.DroppedSamples);
+            Interlocked.Increment(ref context.DroppedSamples);
             return;
         }
 
@@ -229,20 +202,15 @@ public sealed class EventPipeCollector : IDisposable
         {
             long weight;
             if (_lastSampleMs.TryGetValue(tid, out var previous))
-            {
                 weight = Math.Clamp(unixMs - previous, 1, 100_000);
-            }
             else
-            {
-                weight = Math.Max(1, _context.Options.IntervalMicros / 1000);
-            }
+                weight = Math.Max(1, context.Options.IntervalMicros / 1000);
 
             _lastSampleMs[tid] = unixMs;
 
-            var threadName = _context.ThreadNames.Get(tid);
-            var group = _grouper.Group(threadName);
-            _context.Model.AddSample(group, CollectionsMarshal.AsSpan(frames), unixMs, weight);
-            Interlocked.Increment(ref _context.SampleCount);
+            var group = _grouper.Group(context.ThreadNames.Get(tid));
+            context.Model.AddSample(group, CollectionsMarshal.AsSpan(frames), unixMs, weight);
+            Interlocked.Increment(ref context.SampleCount);
         }
     }
 
@@ -255,40 +223,35 @@ public sealed class EventPipeCollector : IDisposable
         _ => FrameCategory.Other
     };
 
-    private void OnGcStart(GCStartTraceData data)
-    {
-        _context.GcStart(data.Depth, data.Reason.ToString(), data.TimeStampRelativeMSec);
-    }
+    private void OnGcStart(GCStartTraceData data) =>
+        context.GcStart(data.Depth, data.Reason.ToString(), data.TimeStampRelativeMSec);
 
-    private void OnGcStop(GCEndTraceData data) => _context.GcStop(data.TimeStampRelativeMSec);
+    private void OnGcStop(GCEndTraceData data) => context.GcStop(data.TimeStampRelativeMSec);
 
-    /// <summary>The band is the mutator-stopped window (suspend-start → resume-complete), not total GC work: a background GC keeps the app running.</summary>
-    private void OnGcSuspendEeStart(GCSuspendEETraceData data) => _suspendEeStartUnixMs = ToUnixMs(data);
+    private void OnGcSuspendEeStart(GCSuspendEETraceData data) => _suspendEeStart = At(data);
 
     private void OnGcRestartEeStop(GCNoUserDataTraceData data)
     {
-        if (_suspendEeStartUnixMs == 0)
-        {
+        if (_suspendEeStart == default)
             return;
-        }
 
-        _context.Timeline.AddBand(_suspendEeStartUnixMs, ToUnixMs(data), "gc_pause", Game.PhaseKind.ProfilerEvent);
-        _suspendEeStartUnixMs = 0;
+        context.Timeline.AddBand(_suspendEeStart, At(data), "gc_pause", Game.PhaseKind.ProfilerEvent);
+        _suspendEeStart = default;
     }
 
-    private long ToUnixMs(TraceEvent data) => _startUnixMs + (long)data.TimeStampRelativeMSec;
+    private DateTimeOffset At(TraceEvent data) => _startTime + TimeSpan.FromMilliseconds(data.TimeStampRelativeMSec);
 
     private void OnGcHeapStats(GCHeapStatsTraceData data)
     {
-        _context.HeapSizeBytes = data.TotalHeapSize;
-        _context.PromotedBytes = data.TotalPromoted;
-        _context.PinnedObjects = data.PinnedObjectCount;
-        _context.GcHandles = data.GCHandleCount;
-        _context.GenerationSizes[0] = data.GenerationSize0;
-        _context.GenerationSizes[1] = data.GenerationSize1;
-        _context.GenerationSizes[2] = data.GenerationSize2;
-        _context.GenerationSizes[3] = data.GenerationSize3;
-        _context.GenerationSizes[4] = data.GenerationSize4;
+        context.HeapSizeBytes = data.TotalHeapSize;
+        context.PromotedBytes = data.TotalPromoted;
+        context.PinnedObjects = data.PinnedObjectCount;
+        context.GcHandles = data.GCHandleCount;
+        context.GenerationSizes[0] = data.GenerationSize0;
+        context.GenerationSizes[1] = data.GenerationSize1;
+        context.GenerationSizes[2] = data.GenerationSize2;
+        context.GenerationSizes[3] = data.GenerationSize3;
+        context.GenerationSizes[4] = data.GenerationSize4;
     }
 
     private void OnMethodLoad(MethodLoadUnloadVerboseTraceData data)
@@ -296,70 +259,61 @@ public sealed class EventPipeCollector : IDisposable
         var start = data.MethodStartAddress;
         var size = (uint)Math.Max(0, data.MethodSize);
         if (start == 0 || size == 0)
-        {
             return;
-        }
 
-        var className = data.MethodNamespace.Length != 0 ? data.MethodNamespace : "<global>";
-        _context.ManagedMethods.Add(start, start + size, data.ModuleID.ToString(), className, data.MethodName, data.MethodSignature, -1);
+        context.ManagedMethods.Add(start, start + size, data.ModuleID.ToString(),
+            data.MethodNamespace.Length != 0 ? data.MethodNamespace : "<global>",
+            data.MethodName, data.MethodSignature, -1);
     }
-
-    private void OnAllocationTick(GCAllocationTickTraceData data) { }
 
     private void OnDynamic(TraceEvent data)
     {
-        var name = data.PayloadByName("Name") as string;
-        if (name is null)
-        {
+        if (data.PayloadByName("Name") is not string name)
             return;
-        }
 
         var mean = data.PayloadByName("Mean") as double? ?? 0;
         switch (name)
         {
             case "gc-heap-size":
-                _context.HeapSizeBytes = (long)(mean * 1_000_000);
+                context.HeapSizeBytes = (long)(mean * 1_000_000);
                 break;
             case "gen-0-size":
-                _context.GenerationSizes[0] = (long)mean;
+                context.GenerationSizes[0] = (long)mean;
                 break;
             case "gen-1-size":
-                _context.GenerationSizes[1] = (long)mean;
+                context.GenerationSizes[1] = (long)mean;
                 break;
             case "gen-2-size":
-                _context.GenerationSizes[2] = (long)mean;
+                context.GenerationSizes[2] = (long)mean;
                 break;
             case "loh-size":
-                _context.GenerationSizes[3] = (long)mean;
+                context.GenerationSizes[3] = (long)mean;
                 break;
             case "poh-size":
-                _context.GenerationSizes[4] = (long)mean;
+                context.GenerationSizes[4] = (long)mean;
                 break;
             case "alloc-rate":
-                if (!_context.IsSelf)
-                {
-                    _context.Series.Record(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), mean);
-                }
-
-                _context.AllocationBytes += (long)mean;
+                context.AllocationBytes += (long)mean;
                 break;
             case "cpu-usage":
-                if (!_context.IsSelf)
+                if (!context.IsSelf)
                 {
-                    _context.CpuProcessPercent = mean;
+                    var at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    context.CpuProcessPercent = mean / 100.0;
+                    if (context.Series.ShouldRecord(at))
+                        context.Series.Record(at, mean / 100.0);
                 }
-
                 break;
             case "time-in-gc":
-                _context.LastTimeInGcPercent = mean;
+                context.LastTimeInGcPercent = mean;
                 break;
             case "total-pause-time-by-gc":
-                _context.TotalPauseMs = (long)mean;
+                context.TotalPauseMs = (long)mean;
                 break;
             case "gen-0-gc-count":
             case "gen-1-gc-count":
             case "gen-2-gc-count":
-                _context.GcCounts[name[4] - '0'] = (long)mean;
+                context.GcCounts[name[4] - '0'] = (long)mean;
                 break;
         }
     }

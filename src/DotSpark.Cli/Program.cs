@@ -53,9 +53,7 @@ static async Task<int> CollectAsync(string[] args)
     var options = new DotSparkOptions();
     var sidecarPath = System.Environment.GetEnvironmentVariable("DOTSPARK_PROFILER");
     if (!string.IsNullOrEmpty(sidecarPath))
-    {
         options.SidecarLibraryPath = sidecarPath;
-    }
 
     var duration = TimeSpan.FromSeconds(30);
     var live = false;
@@ -68,57 +66,43 @@ static async Task<int> CollectAsync(string[] args)
         {
             case "--duration":
                 if (!TryDouble(args, ref i, out var seconds))
-                {
                     return 2;
-                }
 
                 duration = TimeSpan.FromSeconds(seconds);
                 break;
             case "--out":
                 if (!TryString(args, ref i, out var directory))
-                {
                     return 2;
-                }
 
                 options.OutputDirectory = directory;
                 break;
             case "--pid":
                 if (!TryInt(args, ref i, out var pid))
-                {
                     return 2;
-                }
 
                 options.Pid = pid;
                 break;
             case "--interval":
                 if (!TryInt(args, ref i, out var micros))
-                {
                     return 2;
-                }
 
                 options.IntervalMicros = micros;
                 break;
             case "--comment":
                 if (!TryString(args, ref i, out var comment))
-                {
                     return 2;
-                }
 
                 options.Comment = comment;
                 break;
             case "--only-ticks-over":
                 if (!TryLong(args, ref i, out var threshold))
-                {
                     return 2;
-                }
 
                 options.OnlyTicksOverMs = threshold;
                 break;
             case "--grouping":
                 if (!TryString(args, ref i, out var grouping))
-                {
                     return 2;
-                }
 
                 switch (grouping)
                 {
@@ -151,9 +135,7 @@ static async Task<int> CollectAsync(string[] args)
                 break;
             case "--profiler":
                 if (!TryString(args, ref i, out var profilerPath))
-                {
                     return 2;
-                }
 
                 options.SidecarLibraryPath = profilerPath;
                 break;
@@ -165,33 +147,25 @@ static async Task<int> CollectAsync(string[] args)
                 break;
             case "--timeline-ticks":
                 if (!TryInt(args, ref i, out var timelineTicks))
-                {
                     return 2;
-                }
 
                 options.TimelineTicks = timelineTicks;
                 break;
             case "--retain":
                 if (!TryInt(args, ref i, out var windows))
-                {
                     return 2;
-                }
 
                 options.BackgroundWindows = windows;
                 break;
             case "--snapshot-every":
                 if (!TryDouble(args, ref i, out var snapshotSeconds))
-                {
                     return 2;
-                }
 
                 snapshotEvery = snapshotSeconds;
                 break;
             case "--sidecar-log":
                 if (!TryString(args, ref i, out var sidecarLog))
-                {
                     return 2;
-                }
 
                 options.SidecarLogPath = sidecarLog;
                 break;
@@ -259,7 +233,7 @@ static async Task<int> CollectAsync(string[] args)
     var timeline = session.Context.Timeline;
     if (timeline.HasData)
     {
-        Console.WriteLine($"timeline     : {timeline.TickCount} ticks, worst residual {timeline.WorstResidualMs:F3} ms, {timeline.ViolationCount} violations (tolerance {timeline.ToleranceMs:F3} ms)");
+        Console.WriteLine($"timeline     : {timeline.TickCount} ticks, worst residual {timeline.WorstResidual.TotalMilliseconds:F3} ms, {timeline.ViolationCount} violations (tolerance {timeline.Tolerance.TotalMilliseconds:F3} ms)");
     }
     Console.WriteLine($"profile      : {sampler} ({new FileInfo(sampler).Length / 1024} KiB)");
     Console.WriteLine($"health       : {health} ({new FileInfo(health).Length / 1024} KiB)");
@@ -284,14 +258,10 @@ static bool TryInt(string[] args, ref int index, out int value)
 {
     value = 0;
     if (!TryString(args, ref index, out var raw))
-    {
         return false;
-    }
 
     if (int.TryParse(raw, out value))
-    {
         return true;
-    }
 
     Console.Error.WriteLine($"invalid integer: {raw}");
     return false;
@@ -301,14 +271,10 @@ static bool TryLong(string[] args, ref int index, out long value)
 {
     value = 0;
     if (!TryString(args, ref index, out var raw))
-    {
         return false;
-    }
 
     if (long.TryParse(raw, out value))
-    {
         return true;
-    }
 
     Console.Error.WriteLine($"invalid integer: {raw}");
     return false;
@@ -318,14 +284,10 @@ static bool TryDouble(string[] args, ref int index, out double value)
 {
     value = 0;
     if (!TryString(args, ref index, out var raw))
-    {
         return false;
-    }
 
     if (double.TryParse(raw, out value))
-    {
         return true;
-    }
 
     Console.Error.WriteLine($"invalid number: {raw}");
     return false;

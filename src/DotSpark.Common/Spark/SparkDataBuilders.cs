@@ -31,20 +31,14 @@ public static class SparkDataBuilders
 
         // DotSpark extension (field 9): absent unless the host measured phases, so upstream viewers see an ordinary payload
         if (timeline is not null)
-        {
             data.TickTimeline = timeline;
-        }
 
         if (options.ChannelInfo is not null)
-        {
             data.ChannelInfo = options.ChannelInfo;
-        }
 
         var windows = model.SnapshotWindows(out var baseWindow);
         if (windows.Length == 0)
-        {
             return data;
-        }
 
         data.TimeWindows.AddRange(windows);
 
@@ -52,32 +46,23 @@ public static class SparkDataBuilders
 
         foreach (var (threadGroup, thread) in model.Threads.OrderBy(static t => t.Key, StringComparer.Ordinal))
         {
-            _ = threadGroup;
             var threadNode = new ThreadNode { Name = thread.Label };
             if (threadNode.Name.Length == 0)
-            {
                 threadNode.Name = threadGroup;
-            }
 
             for (var i = 0; i < windows.Length; i++)
-            {
                 threadNode.Times.Add(TimeAt(thread.Times, i) * MicrosToMillis);
-            }
 
             var flattened = new List<StackTraceNode>(128);
             foreach (var root in thread.Roots.Values.OrderByDescending(static n => Total(n)).ThenBy(static n => n.Frame.MethodName, StringComparer.Ordinal))
-            {
                 threadNode.ChildrenRefs.Add(ExportNode(root, windows.Length, flattened, classSources));
-            }
 
             threadNode.Children.AddRange(flattened);
             data.Threads.Add(threadNode);
         }
 
         foreach (var (window, stats) in model.WindowStatistics)
-        {
             data.TimeWindowStatistics[window] = BuildWindowStatistics(stats);
-        }
 
         // the viewer indexes timeWindowStatistics[id] unguarded for every id in timeWindows
         foreach (var window in windows)
@@ -94,9 +79,7 @@ public static class SparkDataBuilders
         }
 
         foreach (var (className, source) in classSources)
-        {
             data.ClassSources[className] = source;
-        }
 
         return data;
     }
@@ -105,9 +88,7 @@ public static class SparkDataBuilders
     {
         long total = 0;
         foreach (var value in node.Times)
-        {
             total += value;
-        }
 
         return total;
     }
@@ -124,32 +105,22 @@ public static class SparkDataBuilders
 
         // the viewer truthiness-tests these, so an unknown line stays absent rather than -1 (spark omits it too)
         if (node.Frame.MethodDesc is { Length: > 0 } description)
-        {
             proto.MethodDesc = description;
-        }
 
         if (node.Frame.LineNumber >= 0)
-        {
             proto.LineNumber = node.Frame.LineNumber;
-        }
 
         for (var i = 0; i < windowCount; i++)
-        {
             proto.Times.Add(TimeAt(node.Times, i) * MicrosToMillis);
-        }
 
         if (node.Children is { Count: > 0 } children)
         {
             foreach (var child in children.Values.OrderByDescending(static n => Total(n)).ThenBy(static n => n.Frame.MethodName, StringComparer.Ordinal))
-            {
                 proto.ChildrenRefs.Add(ExportNode(child, windowCount, flattened, classSources));
-            }
         }
 
         if (node.Frame.ClassName.Length != 0)
-        {
             classSources.TryAdd(node.Frame.ClassName, node.Frame.Source);
-        }
 
         var index = flattened.Count;
         flattened.Add(proto);
@@ -202,29 +173,19 @@ public static class SparkDataBuilders
         metadata.ThreadDumper.Patterns.AddRange(options.Threads);
 
         if (options.Ticked)
-        {
             metadata.DataAggregator.TickLengthThreshold = options.TickLengthThresholdMs;
-        }
 
         foreach (var (key, value) in environment.ServerConfigurations)
-        {
-            metadata.ServerConfigurations[key] = value;
-        }
+            metadata.ServerConfigurations[key] = SparkMetadataBuilders.AsJson(value);
 
         foreach (var (key, value) in environment.ExtraMetadata)
-        {
-            metadata.ExtraPlatformMetadata[key] = value;
-        }
+            metadata.ExtraPlatformMetadata[key] = SparkMetadataBuilders.AsJson(value);
 
         foreach (var source in environment.Sources)
-        {
             metadata.Sources[source.Name] = SparkMetadataBuilders.BuildPlugin(source);
-        }
 
         if (SparkMetadataBuilders.BuildMetrics(environment) is { } metrics)
-        {
             metadata.Metrics = metrics;
-        }
 
         return metadata;
     }
@@ -262,24 +223,16 @@ public static class SparkDataBuilders
         };
 
         if (SparkMetadataBuilders.BuildMetrics(environment) is { } metrics)
-        {
             data.Metadata.Metrics = metrics;
-        }
 
         foreach (var (key, value) in environment.ServerConfigurations)
-        {
-            data.Metadata.ServerConfigurations[key] = value;
-        }
+            data.Metadata.ServerConfigurations[key] = SparkMetadataBuilders.AsJson(value);
 
         foreach (var source in environment.Sources)
-        {
             data.Metadata.Sources[source.Name] = SparkMetadataBuilders.BuildPlugin(source);
-        }
 
         foreach (var (key, value) in environment.ExtraMetadata)
-        {
-            data.Metadata.ExtraPlatformMetadata[key] = value;
-        }
+            data.Metadata.ExtraPlatformMetadata[key] = SparkMetadataBuilders.AsJson(value);
 
         for (var i = 0; i < entries.Count; i++)
         {
@@ -311,45 +264,31 @@ public static class SparkDataBuilders
         };
 
         if (channelInfo is not null)
-        {
             data.ChannelInfo = channelInfo;
-        }
 
         // every covered window gets an entry so the health view has a continuous timeline, even without ticks
         foreach (var window in model.SnapshotWindows(out _))
         {
             var stats = model.GetOrAddWindowStatistics(window);
             if (stats.CpuProcess < 0)
-            {
                 stats.CpuProcess = environment.CpuProcessLast1m;
-            }
 
             if (stats.CpuSystem < 0)
-            {
                 stats.CpuSystem = environment.CpuSystemLast1m;
-            }
             data.TimeWindowStatistics[window] = BuildWindowStatistics(stats);
         }
 
         foreach (var (key, value) in environment.ServerConfigurations)
-        {
-            data.Metadata.ServerConfigurations[key] = value;
-        }
+            data.Metadata.ServerConfigurations[key] = SparkMetadataBuilders.AsJson(value);
 
         foreach (var source in environment.Sources)
-        {
             data.Metadata.Sources[source.Name] = SparkMetadataBuilders.BuildPlugin(source);
-        }
 
         foreach (var (key, value) in environment.ExtraMetadata)
-        {
-            data.Metadata.ExtraPlatformMetadata[key] = value;
-        }
+            data.Metadata.ExtraPlatformMetadata[key] = SparkMetadataBuilders.AsJson(value);
 
         if (SparkMetadataBuilders.BuildMetrics(environment) is { } metrics)
-        {
             data.Metadata.Metrics = metrics;
-        }
 
         return data;
     }

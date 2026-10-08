@@ -3,17 +3,14 @@ using DotSpark.Spark.Proto;
 
 namespace DotSpark.Sampling;
 
-/// <summary>Per-tick stacked breakdown: host-raised wall-clock phases plus the process-wide bands (GC pause, EE
-/// suspension) that must never be charged to a component. Residual <c>frame − Σtop-level phases − Σbands</c> is
-/// computed and reported per tick, never smoothed; a residual over tolerance is recorded as a violation.</summary>
 public sealed class TickTimelineModel
 {
     private readonly object _lock = new();
-    private readonly List<(long Start, long End, string Name, PhaseKind Kind)> _bands = [];
-    private readonly List<long> _tickEnds = [];
-    private readonly List<double> _frameMs = [];
-    private readonly List<double> _residualMs = [];
-    private readonly List<double> _idleMs = [];
+    private readonly List<(DateTimeOffset Start, DateTimeOffset End, string Name, PhaseKind Kind)> _bands = [];
+    private readonly List<DateTimeOffset> _tickEnds = [];
+    private readonly List<TimeSpan> _frames = [];
+    private readonly List<TimeSpan> _residuals = [];
+    private readonly List<TimeSpan> _idles = [];
     private readonly List<double[]> _values = [];
     private readonly List<long> _violationOrdinals = [];
     private readonly List<string> _seriesNames = [];
@@ -22,19 +19,20 @@ public sealed class TickTimelineModel
     private readonly Dictionary<string, int> _seriesIndex = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PhaseRing> _phaseRings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PhaseRing> _bandRings = new(StringComparer.Ordinal);
+    private readonly TimeSpan _tolerance;
 
     private long _totalTicks;
-    private long _previousTickEndUnixMs;
+    private DateTimeOffset _previousTickEnd;
 
     public TickTimelineModel(int maxTicks, double toleranceMs = 0.5)
     {
         MaxTicks = Math.Max(16, maxTicks);
-        ToleranceMs = toleranceMs;
+        _tolerance = TimeSpan.FromMilliseconds(toleranceMs);
     }
 
     public int MaxTicks { get; }
 
-    public double ToleranceMs { get; }
+    public TimeSpan Tolerance => _tolerance;
 
     public IReadOnlyList<PhaseDefinition> Phases { get; private set; } = [];
 
@@ -60,10 +58,9 @@ public sealed class TickTimelineModel
         }
     }
 
-    public double WorstResidualMs { get; private set; }
+    public TimeSpan WorstResidual { get; private set; }
 
-    /// <summary>Worst negative residual: phases/bands claiming more than the body (double counting).</summary>
-    public double WorstOveraccountMs { get; private set; }
+    public TimeSpan WorstOveraccount { get; private set; }
 
     public bool HasData
     {
@@ -76,13 +73,13 @@ public sealed class TickTimelineModel
         }
     }
 
-    public long NewestTickEndUnixMs
+    public DateTimeOffset NewestTickEnd
     {
         get
         {
             lock (_lock)
             {
-                return _tickEnds.Count == 0 ? 0 : _tickEnds[^1];
+                return _tickEnds.Count == 0 ? default : _tickEnds[^1];
             }
         }
     }
@@ -93,28 +90,24 @@ public sealed class TickTimelineModel
         {
             Phases = phases;
             foreach (var phase in phases.OrderBy(static p => p.Order))
-            {
                 EnsureSeries(phase.Path, phase.Kind, phase.Parent);
-            }
         }
     }
 
-    public void AddBand(long startUnixMs, long endUnixMs, string name, PhaseKind kind)
+    public void AddBand(DateTimeOffset start, DateTimeOffset end, string name, PhaseKind kind)
     {
-        if (endUnixMs <= startUnixMs)
-        {
+        if (end <= start)
             return;
-        }
 
         lock (_lock)
         {
-            _bands.Add((startUnixMs, endUnixMs, name, kind));
+            _bands.Add((start, end, name, kind));
             EnsureSeries(name, kind, null);
 
             // a band is only needed while a retained tick can still contain it
             if (_tickEnds.Count > 0)
             {
-                var oldest = _tickEnds[0] - 2_000;
+                var oldest = _tickEnds[0] - TimeSpan.FromSeconds(2);
                 _bands.RemoveAll(b => b.End < oldest);
             }
         }
@@ -124,129 +117,123 @@ public sealed class TickTimelineModel
     {
         lock (_lock)
         {
-            if (sample.FrameMs <= 0)
-            {
+            if (sample.FrameMs <= TimeSpan.Zero)
                 return;
-            }
 
             foreach (var (path, _) in sample.Phases)
-            {
                 EnsureSeries(path, PhaseKindOf(path), ParentOf(path));
-            }
 
             // Bands belong to the tick's *period* (wall time since the previous tick end), not the measured body:
             // intersecting with the body would drop most pauses, which land after it. The first tick's period is its body.
-            var periodMs = _previousTickEndUnixMs == 0 ? sample.FrameMs : sample.EndUnixMs - _previousTickEndUnixMs;
-            var bodyStartUnixMs = sample.EndUnixMs - (long)sample.FrameMs;
-            var tickStart = sample.EndUnixMs - (long)Math.Max(0, periodMs);
-            var bands = AccumulateBands(tickStart, sample.EndUnixMs, bodyStartUnixMs);
+            var period = _previousTickEnd == default ? sample.FrameMs : sample.End - _previousTickEnd;
+            var bodyStart = sample.End - sample.FrameMs;
+            var tickStart = sample.End - Math.Max(TimeSpan.Zero, period);
+            var bands = _bands.Count == 0 ? [] : AccumulateBands(tickStart, sample.End, bodyStart);
 
             // every series this tick can touch must exist before the row is sized; series first seen by a later tick are padded by Build
             foreach (var (name, _, _) in bands)
-            {
                 EnsureBandSeries(name);
-            }
 
             foreach (var (name, _) in sample.Bands)
-            {
                 EnsureBandSeries(name);
-            }
 
             var row = new double[_seriesKinds.Count];
-            var accounted = 0.0;
-            foreach (var (path, ms) in sample.Phases)
+            var accounted = TimeSpan.Zero;
+            foreach (var (path, time) in sample.Phases)
             {
-                row[_seriesIndex[path]] += ms;
+                row[_seriesIndex[path]] += time.TotalMilliseconds;
                 if (ParentOf(path) is null)
-                {
-                    accounted += ms;
-                }
+                    accounted += time;
 
-                Track(_phaseRings, path, ms);
+                Track(_phaseRings, path, time);
             }
 
-            // timestamped pauses are an overlay for their tick, never a body segment (a pause in the body is already in frame_ms)
-            var pauseMs = 0.0;
-            var pauseInsideBodyMs = 0.0;
-            foreach (var (name, ms, insideBodyMs) in bands)
+            // timestamped pauses are an overlay for their tick, never a body segment (a pause in the body is already in the frame time)
+            var pause = TimeSpan.Zero;
+            var pauseInsideBody = TimeSpan.Zero;
+            foreach (var (name, time, insideBody) in bands)
             {
-                row[_seriesIndex[name]] += ms;
-                pauseMs += ms;
-                pauseInsideBodyMs += insideBodyMs;
-                Track(_bandRings, name, ms);
+                row[_seriesIndex[name]] += time.TotalMilliseconds;
+                pause += time;
+                pauseInsideBody += insideBody;
+                Track(_bandRings, name, time);
             }
 
             // per-tick bands (e.g. parallel_wait) carry no timestamp: already attributed, so added directly
-            foreach (var (name, ms) in sample.Bands)
+            foreach (var (name, time) in sample.Bands)
             {
-                EnsureBandSeries(name);
-                row[_seriesIndex[name]] += ms;
-                accounted += ms;
-                Track(_bandRings, name, ms);
+                row[_seriesIndex[name]] += time.TotalMilliseconds;
+                accounted += time;
+                Track(_bandRings, name, time);
             }
 
             // residual checks the instrumentation (body accounted for by phases + per-tick bands); idle is the
             // period remainder, so `phases + sample bands + idle == period` holds
             var residual = sample.FrameMs - accounted;
-            var idle = Math.Max(0, periodMs - sample.FrameMs - (pauseMs - pauseInsideBodyMs));
+            var idle = Math.Max(TimeSpan.Zero, period - sample.FrameMs - (pause - pauseInsideBody));
             var hasPhases = sample.Phases.Count > 0;
 
-            _tickEnds.Add(sample.EndUnixMs);
-            _frameMs.Add(sample.FrameMs);
-            _residualMs.Add(hasPhases ? residual : 0);
-            _idleMs.Add(idle);
+            _tickEnds.Add(sample.End);
+            _frames.Add(sample.FrameMs);
+            _residuals.Add(hasPhases ? residual : TimeSpan.Zero);
+            _idles.Add(idle);
             _values.Add(row);
             _totalTicks++;
-            _previousTickEndUnixMs = sample.EndUnixMs;
+            _previousTickEnd = sample.End;
 
-            if (residual < 0 && -residual > WorstOveraccountMs)
-            {
-                WorstOveraccountMs = -residual;
-            }
+            if (residual < TimeSpan.Zero && -residual > WorstOveraccount)
+                WorstOveraccount = -residual;
 
             if (hasPhases)
             {
-                var magnitude = Math.Abs(residual);
-                if (magnitude > WorstResidualMs)
+                var magnitude = residual.Duration();
+                if (magnitude > WorstResidual)
+                    WorstResidual = magnitude;
+
+                // An inclusive child can never exceed its parent; when it does, the spans
+                // are corrupt (overlapping hooks, unit confusion), not slow code.
+                var nested = false;
+                foreach (var (path, time) in sample.Phases)
                 {
-                    WorstResidualMs = magnitude;
+                    if (ParentOf(path) is { } parent && _seriesIndex.TryGetValue(parent, out var parentIndex)
+                        && TimeSpan.FromMilliseconds(row[parentIndex]) < time - _tolerance)
+                    {
+                        nested = true;
+                        break;
+                    }
                 }
 
-                if (magnitude > Math.Max(ToleranceMs, sample.FrameMs * 0.02))
-                {
+                if (magnitude > Math.Max(_tolerance, sample.FrameMs * 0.02) || nested)
                     _violationOrdinals.Add(_totalTicks - 1);
-                }
             }
 
             Prune();
         }
     }
 
-    /// <summary>Materialises the wire message; null when nothing was measured.</summary>
     public TickTimeline? Build()
     {
         lock (_lock)
         {
             if (_tickEnds.Count == 0)
-            {
                 return null;
-            }
 
             var timeline = new TickTimeline
             {
-                StartTimestampMs = _tickEnds[0] - (long)_frameMs[0],
-                ResidualToleranceMs = ToleranceMs,
-                WorstResidualMs = WorstResidualMs
+                StartTimestampMs = (_tickEnds[0] - _frames[0]).ToUnixTimeMilliseconds(),
+                ResidualToleranceMs = _tolerance.TotalMilliseconds,
+                WorstResidualMs = WorstResidual.TotalMilliseconds
             };
 
             for (var i = 1; i < _tickEnds.Count; i++)
-            {
-                timeline.TickDeltasMs.Add((uint)Math.Clamp(_tickEnds[i] - _tickEnds[i - 1], 0, uint.MaxValue));
-            }
+                timeline.TickDeltasMs.Add((uint)Math.Clamp((_tickEnds[i] - _tickEnds[i - 1]).TotalMilliseconds, 0, uint.MaxValue));
 
-            timeline.FrameMs.AddRange(_frameMs);
-            timeline.ResidualMs.AddRange(_residualMs);
-            timeline.IdleMs.AddRange(_idleMs);
+            foreach (var frame in _frames)
+                timeline.FrameMs.Add(frame.TotalMilliseconds);
+            foreach (var residual in _residuals)
+                timeline.ResidualMs.Add(residual.TotalMilliseconds);
+            foreach (var idle in _idles)
+                timeline.IdleMs.Add(idle.TotalMilliseconds);
             timeline.ResidualViolationTicks.AddRange(RetainedViolations());
 
             for (var series = 0; series < _seriesKinds.Count; series++)
@@ -257,9 +244,7 @@ public sealed class TickTimelineModel
                 timeline.SeriesOffsets.Add((uint)timeline.Values.Count);
 
                 foreach (var row in _values)
-                {
                     timeline.Values.Add(series < row.Length ? row[series] : 0);
-                }
             }
 
             timeline.SeriesOffsets.Add((uint)timeline.Values.Count);
@@ -274,9 +259,7 @@ public sealed class TickTimelineModel
         foreach (var ordinal in _violationOrdinals)
         {
             if (ordinal >= oldestRetained)
-            {
                 yield return (uint)(ordinal - oldestRetained);
-            }
         }
     }
 
@@ -287,9 +270,7 @@ public sealed class TickTimelineModel
         {
             var ordered = samples.Snapshot();
             if (ordered.Length == 0)
-            {
                 continue;
-            }
 
             flow.Nodes.Add(new TickFlow.Types.FlowNode
             {
@@ -308,9 +289,7 @@ public sealed class TickTimelineModel
         {
             var ordered = samples.Snapshot();
             if (ordered.Length == 0)
-            {
                 continue;
-            }
 
             flow.Nodes.Add(new TickFlow.Types.FlowNode
             {
@@ -331,52 +310,43 @@ public sealed class TickTimelineModel
     private static long Percentile(long[] sorted, double percentile)
     {
         if (sorted.Length == 0)
-        {
             return 0;
-        }
 
         var rank = (int)Math.Ceiling(percentile * (sorted.Length - 1));
         return sorted[Math.Clamp(rank, 0, sorted.Length - 1)];
     }
 
-    /// <summary>Intersects timestamped bands with the tick period (union per name) and reports how much fell outside the body.</summary>
-    private List<(string Name, double Ms, double InsideBodyMs)> AccumulateBands(long tickStartUnixMs, long tickEndUnixMs, long bodyStartUnixMs)
+    private List<(string Name, TimeSpan Total, TimeSpan InsideBody)> AccumulateBands(DateTimeOffset tickStart, DateTimeOffset tickEnd, DateTimeOffset bodyStart)
     {
-        var result = new List<(string, double, double)>();
+        var result = new List<(string, TimeSpan, TimeSpan)>();
         foreach (var group in _bands
-                     .Where(b => b.End >= tickStartUnixMs && b.Start <= tickEndUnixMs)
+                     .Where(b => b.End >= tickStart && b.Start <= tickEnd)
                      .GroupBy(static b => b.Name, StringComparer.Ordinal))
         {
             // union within the tick: the same pause reported by two sources is counted once
             var ordered = group.OrderBy(static b => b.Start).ToArray();
-            var start = Math.Max(ordered[0].Start, tickStartUnixMs);
-            var end = Math.Max(start, Math.Min(ordered[0].End, tickEndUnixMs));
-            var segments = new List<(long Start, long End)> { (start, end) };
+            var start = Math.Max(ordered[0].Start, tickStart);
+            var end = Math.Max(start, Math.Min(ordered[0].End, tickEnd));
+            var segments = new List<(DateTimeOffset Start, DateTimeOffset End)> { (start, end) };
             for (var i = 1; i < ordered.Length; i++)
             {
-                var s = Math.Max(ordered[i].Start, tickStartUnixMs);
-                var e = Math.Max(s, Math.Min(ordered[i].End, tickEndUnixMs));
+                var s = Math.Max(ordered[i].Start, tickStart);
+                var e = Math.Max(s, Math.Min(ordered[i].End, tickEnd));
                 if (s > segments[^1].End)
-                {
                     segments.Add((s, e));
-                }
                 else if (e > segments[^1].End)
-                {
                     segments[^1] = (segments[^1].Start, e);
-                }
             }
 
-            var total = 0.0;
-            var insideBody = 0.0;
+            var total = TimeSpan.Zero;
+            var insideBody = TimeSpan.Zero;
             foreach (var (segmentStart, segmentEnd) in segments)
             {
                 total += segmentEnd - segmentStart;
-                var overlapStart = Math.Max(segmentStart, bodyStartUnixMs);
-                var overlapEnd = Math.Min(segmentEnd, tickEndUnixMs);
+                var overlapStart = Math.Max(segmentStart, bodyStart);
+                var overlapEnd = Math.Min(segmentEnd, tickEnd);
                 if (overlapEnd > overlapStart)
-                {
                     insideBody += overlapEnd - overlapStart;
-                }
             }
 
             result.Add((group.Key, total, insideBody));
@@ -385,19 +355,16 @@ public sealed class TickTimelineModel
         return result;
     }
 
-    /// <summary>Kind of a band series: the catalogue's, else ParallelWait (the only band a host may raise per tick).</summary>
     private PhaseKind EnsureBandSeries(string name)
     {
         if (_seriesIndex.TryGetValue(name, out var index))
-        {
             return _seriesKinds[index];
-        }
 
         EnsureSeries(name, PhaseKind.ParallelWait, null);
         return PhaseKind.ParallelWait;
     }
 
-    private static void Track(Dictionary<string, PhaseRing> rings, string name, double ms)
+    private static void Track(Dictionary<string, PhaseRing> rings, string name, TimeSpan time)
     {
         if (!rings.TryGetValue(name, out var ring))
         {
@@ -405,7 +372,7 @@ public sealed class TickTimelineModel
             rings[name] = ring;
         }
 
-        ring.Add((long)Math.Round(ms * 1000));
+        ring.Add(time.Ticks / 10);
     }
 
     private static string? ParentOf(string path)
@@ -419,9 +386,7 @@ public sealed class TickTimelineModel
         foreach (var phase in Phases)
         {
             if (string.Equals(phase.Path, path, StringComparison.Ordinal))
-            {
                 return phase.Kind;
-            }
         }
 
         return PhaseKind.Instrumented;
@@ -430,9 +395,7 @@ public sealed class TickTimelineModel
     private void EnsureSeries(string name, PhaseKind kind, string? parent)
     {
         if (_seriesIndex.ContainsKey(name))
-        {
             return;
-        }
 
         _seriesIndex[name] = _seriesNames.Count;
         _seriesNames.Add(name);
@@ -445,17 +408,15 @@ public sealed class TickTimelineModel
         while (_tickEnds.Count > MaxTicks)
         {
             _tickEnds.RemoveAt(0);
-            _frameMs.RemoveAt(0);
-            _residualMs.RemoveAt(0);
-            _idleMs.RemoveAt(0);
+            _frames.RemoveAt(0);
+            _residuals.RemoveAt(0);
+            _idles.RemoveAt(0);
             _values.RemoveAt(0);
         }
 
         var oldestRetained = _totalTicks - _tickEnds.Count;
         if (_violationOrdinals.Count > 0)
-        {
             _violationOrdinals.RemoveAll(v => v < oldestRetained);
-        }
     }
 
     private static PhaseKindPb KindToProto(PhaseKind kind) => kind switch
@@ -477,24 +438,18 @@ public sealed class TickTimelineModel
             _values[_head] = value;
             _head = (_head + 1) % _values.Length;
             if (_count < _values.Length)
-            {
                 _count++;
-            }
         }
 
         public long[] Snapshot()
         {
             if (_count == 0)
-            {
                 return [];
-            }
 
             var result = new long[_count];
             var start = _count == _values.Length ? _head : 0;
             for (var i = 0; i < _count; i++)
-            {
                 result[i] = _values[(start + i) % _values.Length];
-            }
 
             Array.Sort(result);
             return result;

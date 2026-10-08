@@ -90,6 +90,46 @@ public class HostProbeTests
     }
 
     [TestMethod]
+    public void CgroupLimitNarrowsMemoryToTheContainer()
+    {
+        var host = new MemoryFacts(6_000_000_000, 8_000_000_000, 0, 0);
+
+        var limited = HostProbe.ResolveCgroupMemory(host, "2147483648\n", "1073741824\n", null, "12345\n");
+        Assert.AreEqual(2147483648L, limited.PhysicalTotalBytes);
+        Assert.AreEqual(1073741824L, limited.PhysicalUsedBytes);
+        Assert.AreEqual(12345L, limited.SwapUsedBytes);
+
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, "max\n", "1073741824\n", null, null),
+            "an uncapped v2 hierarchy keeps the meminfo numbers");
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, "9223372036854771712\n", "1073741824\n", null, null),
+            "an uncapped v1 hierarchy keeps the meminfo numbers");
+    }
+
+    [TestMethod]
+    public void CgroupV1UsageAppliesLikeV2Current()
+    {
+        var host = new MemoryFacts(6_000_000_000, 8_000_000_000, 1, 2);
+        var resolved = HostProbe.ResolveCgroupMemory(host, "2147483648\n", null, "536870912\n", null);
+        Assert.AreEqual(2147483648L, resolved.PhysicalTotalBytes);
+        Assert.AreEqual(536870912L, resolved.PhysicalUsedBytes);
+        Assert.AreEqual(0L, resolved.SwapUsedBytes, "no swap file, no swap usage");
+        Assert.AreEqual(2L, resolved.SwapTotalBytes, "swap capacity stays host-scoped");
+    }
+
+    [TestMethod]
+    public void CgroupGarbageFallsBackToHostNumbers()
+    {
+        var host = new MemoryFacts(6_000_000_000, 8_000_000_000, 1, 2);
+
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, null, null, null, null));
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, "garbage\n", "100\n", null, null));
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, "2147483648\n", null, null, null),
+            "a limit without a readable usage keeps the meminfo numbers");
+        Assert.AreEqual(host, HostProbe.ResolveCgroupMemory(host, "9000000000\n", "100\n", null, null),
+            "a limit above host total is not a limit");
+    }
+
+    [TestMethod]
     public void CpuCountersAreWellFormedAndAdvanceWhileBusy()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())

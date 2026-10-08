@@ -99,15 +99,22 @@ public class SidecarBundleTests
     }
 
     [TestMethod]
-    public void ExplicitMissingPathIsReportedAsNotLocated()
+    public void ExplicitMissingPathThrowsNotFound()
     {
         Assert.IsNull(SidecarAttach.Locate("/definitely/not/a/sidecar.so"));
-        Assert.IsFalse(SidecarAttach.TryAttach(Environment.ProcessId, "/definitely/not/a/sidecar.so", "/tmp/x.log", out var error));
-        StringAssert.Contains(error, "not found");
+        try
+        {
+            SidecarAttach.Attach(Environment.ProcessId, "/definitely/not/a/sidecar.so", "/tmp/x.log");
+            Assert.Fail("expected attach to throw");
+        }
+        catch (FileNotFoundException ex)
+        {
+            StringAssert.Contains(ex.Message, "not found");
+        }
     }
 
     [TestMethod]
-    public void AttachToAnUnknownProcessReportsTheDiagnosticsFailure()
+    public void AttachToAnUnknownProcessThrowsWithAReason()
     {
         var library = SidecarAttach.Locate();
         if (library is null)
@@ -115,9 +122,16 @@ public class SidecarBundleTests
             Assert.Inconclusive("sidecar not bundled in this build");
         }
 
-        // 0x7FFFFFF0 is not a live process: the attach must fail with a reason, never throw
-        Assert.IsFalse(SidecarAttach.TryAttach(0x7FFFFFF0, library, Path.Combine(Path.GetTempPath(), "dotspark-attach-test.log"), out var error));
-        Assert.IsFalse(string.IsNullOrWhiteSpace(error));
+        // 0x7FFFFFF0 is not a live process: the attach must throw with a reason
+        try
+        {
+            SidecarAttach.Attach(0x7FFFFFF0, library, Path.Combine(Path.GetTempPath(), "dotspark-attach-test.log"));
+            Assert.Fail("expected attach to throw");
+        }
+        catch (Exception ex)
+        {
+            Assert.IsFalse(string.IsNullOrWhiteSpace(ex.Message));
+        }
     }
 }
 

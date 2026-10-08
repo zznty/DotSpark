@@ -1,6 +1,7 @@
 using DotSpark.Game;
 using DotSpark.Sampling;
 using DotSpark.Spark.Proto;
+using System.Text.Json;
 
 namespace DotSpark.Spark;
 
@@ -62,7 +63,6 @@ public sealed class SparkEnvironment
 
     public double[] GcTotalMs { get; set; } = new double[3];
 
-    /// <summary>Per-generation heap sizes (gen0, gen1, gen2, loh, poh); -1 when unknown.</summary>
     public long[] GenerationSizes { get; set; } = [-1, -1, -1, -1, -1];
 
     public long AllocationBytes { get; set; }
@@ -77,7 +77,7 @@ public sealed class SparkEnvironment
 
     public double TpsLast15M { get; set; } = -1;
 
-    /// <summary>Pooled tick-duration rollups over the last 1/5 windows the viewer's MSPT widget reads; null when no ticks.</summary>
+    // Pooled tick-duration rollups over the last 1/5 windows; null when no ticks were seen.
     public RollingAverage? MsptLast1M { get; set; }
 
     public RollingAverage? MsptLast5M { get; set; }
@@ -86,7 +86,7 @@ public sealed class SparkEnvironment
 
     public double GameMaxIdealMspt { get; set; }
 
-    /// <summary>Bytes used/total on the volume we write to; the viewer's disk widget dereferences this unconditionally, so it is always emitted (zeros = probe failed).</summary>
+    // Always emitted; zeros mean the probe failed (the viewer's disk widget dereferences this unconditionally).
     public long DiskUsedBytes { get; set; }
 
     public long DiskTotalBytes { get; set; }
@@ -96,7 +96,7 @@ public sealed class SparkEnvironment
     public static SparkEnvironment From(IGameAdapter adapter, DotSparkOptions options)
     {
         var (diskUsed, diskTotal) = ProbeDisk();
-        var environment = new SparkEnvironment
+        return new SparkEnvironment
         {
             PlatformName = adapter.Name,
             PlatformVersion = adapter.Version,
@@ -113,7 +113,6 @@ public sealed class SparkEnvironment
             DiskUsedBytes = diskUsed,
             DiskTotalBytes = diskTotal
         };
-        return environment;
     }
 
     private static (long Used, long Total) ProbeDisk()
@@ -164,6 +163,10 @@ public static class SparkMetadataBuilders
         Builtin = entry.Builtin
     };
 
+    // Both string maps are JSON by contract (upstream serializes JsonElements; the viewer
+    // JSON.parses every value). Adapter values are flat strings, so they are stored quoted.
+    public static string AsJson(string value) => JsonSerializer.Serialize(value);
+
     public static SystemStatistics BuildSystem(SparkEnvironment environment)
     {
         var stats = new SystemStatistics
@@ -208,6 +211,14 @@ public static class SparkMetadataBuilders
                 Name = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
                 Version = Environment.OSVersion.Version.ToString()
             },
+            // The viewer dereferences java unconditionally; a .NET runtime answers with its own version.
+            // The Jvm tab stays hidden: there are no JVM flags to show (see the gated vmArgs check).
+            Java = new SystemStatistics.Types.Java
+            {
+                Vendor = "Microsoft",
+                Version = environment.RuntimeVersion,
+                VendorVersion = environment.RuntimeVersion
+            },
             Jvm = new SystemStatistics.Types.Jvm
             {
                 Name = "CoreCLR",
@@ -220,9 +231,7 @@ public static class SparkMetadataBuilders
         {
             var count = environment.GcCounts[generation];
             if (count <= 0)
-            {
                 continue;
-            }
 
             var totalMs = environment.GcTotalMs[generation];
             stats.Gc[$"Gen{generation}"] = new SystemStatistics.Types.Gc
@@ -296,9 +305,7 @@ public static class SparkMetadataBuilders
         {
             var size = environment.GenerationSizes[i];
             if (size < 0)
-            {
                 continue;
-            }
 
             stats.Memory.Pools.Add(new PlatformStatistics.Types.Memory.Types.MemoryPool
             {
@@ -308,22 +315,46 @@ public static class SparkMetadataBuilders
         }
 
         foreach (var (name, gc) in BuildSystem(environment).Gc)
-        {
             stats.Gc[name] = new PlatformStatistics.Types.Gc
             {
                 Total = gc.Total,
                 AvgTime = gc.AvgTime,
                 AvgFrequency = gc.AvgFrequency
             };
-        }
 
         if (environment.World is { } world)
         {
-            stats.World = new WorldStatistics
+            stats.World = new WorldStatistics { TotalEntities = world.Entities };
+            foreach (var (type, count) in world.EntityTypes)
+                stats.World.EntityCounts[type] = count;
+            foreach (var pack in world.DataPacks)
+                stats.World.DataPacks.Add(new WorldStatistics.Types.DataPack
+                {
+                    Name = pack.Name,
+                    Description = pack.Description,
+                    Source = pack.Source,
+                    Builtin = pack.BuiltIn
+                });
+
+            var region = new WorldStatistics.Types.Region { TotalEntities = world.Entities };
+            foreach (var chunk in world.ChunkBreakdown.OrderByDescending(static c => c.TotalEntities))
             {
+                var row = new WorldStatistics.Types.Chunk
+                {
+                    X = chunk.X,
+                    Z = chunk.Z,
+                    TotalEntities = chunk.TotalEntities
+                };
+                foreach (var (type, count) in chunk.EntityCounts)
+                    row.EntityCounts[type] = count;
+                region.Chunks.Add(row);
+            }
+            stats.World.Worlds.Add(new WorldStatistics.Types.World
+            {
+                Name = world.WorldName,
                 TotalEntities = world.Entities,
-                EntityCounts = { ["entities"] = world.Entities }
-            };
+                Regions = { region }
+            });
         }
 
         return stats;
@@ -332,9 +363,7 @@ public static class SparkMetadataBuilders
     public static Metrics? BuildMetrics(SparkEnvironment environment)
     {
         if (environment.Series is not { Count: > 0 } series)
-        {
             return null;
-        }
 
         var metrics = new Metrics();
 

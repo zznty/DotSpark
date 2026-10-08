@@ -1,19 +1,14 @@
-using System.Reflection;
 using System.Xml.Linq;
+using Graphs;
+using Microsoft.Diagnostics.Tools.GCDump;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Reads a <c>.gcdump</c> produced by <c>dotnet-gcdump collect</c>: a PerfView
-/// <c>Graphs.MemoryGraph</c> FastSerialization stream, which ClrMD's <c>LoadDump</c> does not accept and whose
-/// reader is not a published API. The only exact reader is inside the <c>dotnet-gcdump</c> tool, so it is loaded
-/// by reflection: <c>GCHeapDump</c> deserialises the stream and <c>MemoryGraph.HistogramByTypeXml</c> emits the
-/// summed per-type size and count (the graph's own <c>TotalSize</c>, unlike the tool's <c>report</c> output).</summary>
+// Reads .gcdump streams (PerfView Graphs.MemoryGraph FastSerialization) with the reader
+// vendored from dotnet/diagnostics (MIT) under GcDump/: ClrMD cannot open them.
 internal static class GcDumpReader
 {
     public const string Source = "gcdump";
-
-    private static string? _toolAssembly;
-    private static string _toolVersion = string.Empty;
 
     public static bool IsGcDumpFile(string path)
     {
@@ -22,7 +17,7 @@ internal static class GcDumpReader
             using var stream = File.OpenRead(path);
             Span<byte> head = stackalloc byte[32];
             var read = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
-            return System.Text.Encoding.ASCII.GetString(head[..read]).Contains("!FastSerialization", StringComparison.Ordinal);
+            return head[..read].StartsWith("!FastSerialization"u8);
         }
         catch (IOException)
         {
@@ -32,75 +27,55 @@ internal static class GcDumpReader
 
     public static HeapHistogram Read(string path)
     {
-        var toolAssembly = _toolAssembly ??= LocateToolAssembly();
-        if (toolAssembly is null)
-        {
-            throw new HeapAnalysisException(
-                "reading a .gcdump needs the dotnet-gcdump tool, which owns the format's reader " +
-                "(ClrMD cannot open FastSerialization .gcdump files). Install it with " +
-                "`dotnet tool install -g dotnet-gcdump`, or collect a core dump (`dotnet-dump collect -p <pid>`) and use --dump.");
-        }
-
-        var xml = ReadHistogramXml(toolAssembly, path);
-        return ParseHistogramXml(xml);
-    }
-
-    public static string ToolVersion => _toolVersion;
-
-    private static string ReadHistogramXml(string toolAssembly, string path)
-    {
-        Assembly tool;
+        MemoryGraph graph;
         try
         {
-            var directory = Path.GetDirectoryName(toolAssembly)!;
-            var fastSerialization = Path.Combine(directory, "Microsoft.Diagnostics.FastSerialization.dll");
-            if (File.Exists(fastSerialization))
-            {
-                _ = Assembly.LoadFrom(fastSerialization);
-            }
-
-            tool = Assembly.LoadFrom(toolAssembly);
-        }
-        catch (Exception ex)
-        {
-            throw new HeapAnalysisException($"could not load the dotnet-gcdump reader '{toolAssembly}': {AttachCommand.Flatten(ex)}");
-        }
-
-        _toolVersion = tool.GetName().Version?.ToString() ?? string.Empty;
-
-        try
-        {
-            var dumpType = tool.GetType("GCHeapDump", throwOnError: false)
-                ?? throw new HeapAnalysisException($"unexpected dotnet-gcdump layout at '{toolAssembly}': type GCHeapDump not found");
-            var ctor = dumpType.GetConstructor([typeof(Stream), typeof(string)])
-                ?? throw new HeapAnalysisException($"unexpected dotnet-gcdump layout at '{toolAssembly}': GCHeapDump(Stream, string) not found");
-
-            object dump;
-            using (var stream = File.OpenRead(path))
-            {
-                dump = ctor.Invoke([stream, Path.GetFileName(path)]);
-            }
-
-            var graph = dumpType.GetProperty("MemoryGraph")?.GetValue(dump)
-                ?? throw new HeapAnalysisException($"unexpected dotnet-gcdump layout at '{toolAssembly}': MemoryGraph not found");
-            var histogramMethod = graph.GetType().GetMethod("HistogramByTypeXml", [typeof(long)])
-                ?? throw new HeapAnalysisException($"unexpected dotnet-gcdump layout at '{toolAssembly}': Graph.HistogramByTypeXml not found");
-
-            return histogramMethod.Invoke(graph, [0L]) as string
-                ?? throw new HeapAnalysisException($"dotnet-gcdump returned no histogram for '{path}'");
+            using var stream = File.OpenRead(path);
+            graph = new GCHeapDump(stream, Path.GetFileName(path)).MemoryGraph;
         }
         catch (HeapAnalysisException)
         {
             throw;
         }
-        catch (TargetInvocationException ex)
+        catch (Exception ex)
         {
-            throw new HeapAnalysisException($"'{path}' is not a readable .gcdump: {AttachCommand.Flatten(ex.InnerException ?? ex)}");
+            throw new HeapAnalysisException($"'{path}' is not a readable .gcdump: {AttachCommand.Flatten(ex)}");
+        }
+
+        return Histogram(graph, path);
+    }
+
+    public static HeapHistogram Collect(int pid, TimeSpan timeout)
+    {
+        var graph = new MemoryGraph(50_000);
+        var collected = EventPipeDotNetHeapDumper.DumpFromEventPipe(
+            CancellationToken.None, pid, null!, graph, TextWriter.Null,
+            (int)Math.Max(1, timeout.TotalSeconds), new DotNetHeapInfo());
+        if (!collected)
+            throw new HeapAnalysisException($"collecting a heap dump from pid {pid} produced no GC data");
+
+        graph.AllowReading();
+        return Histogram(graph, $"pid {pid}");
+    }
+
+    private static HeapHistogram Histogram(MemoryGraph graph, string where)
+    {
+        string xml;
+        try
+        {
+            xml = graph.HistogramByTypeXml(0)
+                ?? throw new HeapAnalysisException($"heap histogram came back empty for '{where}'");
+        }
+        catch (HeapAnalysisException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
-            throw new HeapAnalysisException($"could not read .gcdump '{path}': {AttachCommand.Flatten(ex)}");
+            throw new HeapAnalysisException($"could not build the heap histogram for '{where}': {AttachCommand.Flatten(ex)}");
         }
+
+        return ParseHistogramXml(xml);
     }
 
     private static HeapHistogram ParseHistogramXml(string xml)
@@ -109,11 +84,11 @@ internal static class GcDumpReader
         try
         {
             root = XDocument.Parse(xml).Root
-                ?? throw new HeapAnalysisException("dotnet-gcdump produced an empty heap histogram");
+            ?? throw new HeapAnalysisException("heap histogram came back empty");
         }
         catch (System.Xml.XmlException ex)
         {
-            throw new HeapAnalysisException($"could not parse the dotnet-gcdump histogram: {ex.Message}");
+            throw new HeapAnalysisException($"could not parse the heap histogram: {ex.Message}");
         }
 
         var builder = new HistogramBuilder();
@@ -123,9 +98,7 @@ internal static class GcDumpReader
             var size = (long?)element.Attribute("Size");
             var count = (long?)element.Attribute("Count");
             if (name is null || size is null || count is null)
-            {
                 continue;
-            }
 
             builder.Add(BareTypeName(name), count.Value, size.Value);
         }
@@ -133,96 +106,11 @@ internal static class GcDumpReader
         return builder.Build(ClrMdHeap.MaxEntries);
     }
 
-    /// <summary>The graph splits a type into size buckets above 1 KiB (<c>Foo (Bytes &gt; 1M)</c>), folded back onto the bare name.</summary>
+    // The graph splits a type into size buckets above 1 KiB (Foo (Bytes > 1M)), folded back onto the bare name.
     private static string BareTypeName(string name)
     {
         const string marker = " (Bytes > ";
         var index = name.LastIndexOf(marker, StringComparison.Ordinal);
         return index > 0 && name.EndsWith(')') ? name[..index] : name;
-    }
-
-    private static string? LocateToolAssembly()
-    {
-        var executableName = OperatingSystem.IsWindows() ? "dotnet-gcdump.exe" : "dotnet-gcdump";
-        var executable = FindOnPath(executableName);
-        if (executable is not null && FindInToolsRoot(Path.GetDirectoryName(executable)!) is { } fromPath)
-        {
-            return fromPath;
-        }
-
-        // Global tools live under the CLI tools root even when the shim is reachable from elsewhere.
-        var cliHome = Environment.GetEnvironmentVariable("DOTNET_CLI_HOME");
-        var roots = new List<string>();
-        if (!string.IsNullOrEmpty(cliHome))
-        {
-            roots.Add(Path.Combine(cliHome, ".dotnet", "tools"));
-            roots.Add(Path.Combine(cliHome, "tools"));
-        }
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!string.IsNullOrEmpty(home))
-        {
-            roots.Add(Path.Combine(home, ".dotnet", "tools"));
-        }
-
-        foreach (var root in roots)
-        {
-            if (Directory.Exists(root) && FindInToolsRoot(root) is { } found)
-            {
-                return found;
-            }
-        }
-
-        return null;
-    }
-
-    private static string? FindInToolsRoot(string toolsRoot)
-    {
-        var store = Path.Combine(toolsRoot, ".store", "dotnet-gcdump");
-        if (Directory.Exists(store))
-        {
-            try
-            {
-                var newest = Directory.EnumerateFiles(store, "dotnet-gcdump.dll", SearchOption.AllDirectories)
-                    .OrderByDescending(File.GetLastWriteTimeUtc)
-                    .FirstOrDefault();
-                if (newest is not null)
-                {
-                    return newest;
-                }
-            }
-            catch (IOException)
-            {
-            }
-        }
-
-        var direct = Path.Combine(toolsRoot, "dotnet-gcdump.dll");
-        return File.Exists(direct) ? direct : null;
-    }
-
-    private static string? FindOnPath(string fileName)
-    {
-        var path = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrEmpty(path))
-        {
-            return null;
-        }
-
-        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            try
-            {
-                var candidate = Path.Combine(directory, fileName);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-            catch (ArgumentException)
-            {
-            }
-        }
-
-        return null;
     }
 }

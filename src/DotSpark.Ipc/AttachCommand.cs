@@ -2,10 +2,9 @@ using DotSpark.Game;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Profiles an already-running process over the diagnostics IPC: nothing is loaded into the target,
-/// the sample profiler, GC/JIT/loader events and counters all arrive through the <see cref="DotSparkSession"/>
-/// EventPipe session, and the current user must own the target (its runtime must publish a diagnostics
-/// endpoint).</summary>
+// Profiles an already-running process over the diagnostics IPC: nothing is loaded into the target,
+// the sample profiler, GC/JIT/loader events and counters all arrive through the DotSparkSession
+// EventPipe session, and the current user must own the target (its runtime must publish a diagnostics endpoint).
 internal static class AttachCommand
 {
     private const double DefaultDurationSeconds = 30;
@@ -20,7 +19,7 @@ internal static class AttachCommand
         var live = false;
 
         var reader = new ArgReader(args);
-        while (reader.TryNext(out var arg))
+        while (reader.Next() is { } arg)
         {
             switch (arg)
             {
@@ -54,14 +53,10 @@ internal static class AttachCommand
         }
 
         if (pid is not int targetPid || targetPid <= 0)
-        {
             throw new UsageException("attach requires --pid <pid>");
-        }
 
         if (duration <= TimeSpan.Zero)
-        {
             throw new UsageException("--duration must be positive");
-        }
 
         Directory.CreateDirectory(outDir);
         var options = new DotSparkOptions
@@ -98,9 +93,7 @@ internal static class AttachCommand
                 var liveSession = await session.StartLiveAsync().ConfigureAwait(false);
                 Console.WriteLine($"live viewer: {liveSession.ViewerUrl}");
                 if (liveSession.PendingClients.Count > 0)
-                {
                     Console.WriteLine($"pending viewer clients (run `dotspark trust <id>`): {string.Join(", ", liveSession.PendingClients)}");
-                }
             }
             catch (Exception ex)
             {
@@ -160,16 +153,13 @@ internal static class AttachCommand
         return Program.ExitOk;
     }
 
-    /// <summary>Prints the flattened attach error (no stack trace), returns the attach-failed exit code, and adds Linux's ptrace hint on a permission denial.</summary>
     internal static int AttachFailure(string what, Exception ex)
     {
         Console.Error.WriteLine($"{what}: {Flatten(ex)}");
         if (OperatingSystem.IsLinux() && IsPermissionFailure(ex))
-        {
             Console.Error.WriteLine(
                 "hint: reading another process' memory needs ptrace permission; check /proc/sys/kernel/yama/ptrace_scope " +
                 "(1 restricts it to descendants) or run once as root, or use --dump with a dump collected via `dotnet-dump collect`.");
-        }
 
         return Program.ExitAttachFailed;
     }
@@ -180,9 +170,7 @@ internal static class AttachCommand
         for (var inner = ex.InnerException; inner is not null; inner = inner.InnerException)
         {
             if (!string.IsNullOrWhiteSpace(inner.Message) && !message.Contains(inner.Message, StringComparison.Ordinal))
-            {
                 message += $" -> {inner.GetType().Name}: {inner.Message}";
-            }
         }
 
         return message;
@@ -193,18 +181,14 @@ internal static class AttachCommand
         for (var current = ex; current is not null; current = current.InnerException)
         {
             if (current is UnauthorizedAccessException)
-            {
                 return true;
-            }
 
             var message = current.Message;
             if (message.Contains("ptrace", StringComparison.OrdinalIgnoreCase)
                 || message.Contains("Permission", StringComparison.OrdinalIgnoreCase)
                 || message.Contains("Operation not permitted", StringComparison.OrdinalIgnoreCase)
                 || message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase))
-            {
                 return true;
-            }
         }
 
         return false;

@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
-using DotSpark.Viewer;
 using DotSpark.Spark.Proto;
+using DotSpark.Viewer;
 using Google.Protobuf;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -233,5 +233,30 @@ public class ViewerProtocolTests
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    [TestMethod]
+    public void SamplerUploadsAreDueOnIntervalAndPauseOnThrottle()
+    {
+        var gate = new UploadGate(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5));
+        var start = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
+
+        Assert.IsTrue(gate.IsDue(start), "no upload yet");
+        Assert.IsNull(gate.PausedUntil);
+
+        gate.MarkUploaded(start);
+        Assert.IsFalse(gate.IsDue(start + TimeSpan.FromSeconds(59)));
+        Assert.IsTrue(gate.IsDue(start + TimeSpan.FromMinutes(1)));
+        Assert.IsNull(gate.PausedUntil);
+
+        gate.MarkThrottled(start);
+        Assert.IsFalse(gate.IsDue(start + TimeSpan.FromMinutes(1)), "throttled uploads wait out the backoff");
+        Assert.AreEqual(start + TimeSpan.FromMinutes(5), gate.PausedUntil);
+        Assert.IsTrue(gate.IsDue(start + TimeSpan.FromMinutes(5)), "backoff expiry retries");
+        Assert.IsFalse(gate.IsDue(start + TimeSpan.FromMinutes(4)));
+
+        gate.MarkUploaded(start + TimeSpan.FromMinutes(5));
+        Assert.IsNull(gate.PausedUntil, "a success clears the pause");
+        Assert.IsFalse(gate.IsDue(start + TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(30)));
     }
 }

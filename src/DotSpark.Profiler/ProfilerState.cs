@@ -5,12 +5,6 @@ using Silhouette;
 
 namespace DotSpark.Profiler;
 
-/// <summary>Collected profiler state: a fixed-size ring of events plus monotonic counters, with a deferred text log.</summary>
-/// <remarks><c>Record*</c> runs on GC/suspension callbacks and touches pre-allocated storage and
-/// <see cref="Interlocked"/> only — no allocation, no lock, no blocking I/O; the allocating metadata lookups happen
-/// in JIT/module callbacks instead. A background thread appends new slots every <see cref="FlushIntervalMs"/> ms to
-/// a stream opened <c>WriteThrough</c> with <see cref="FileShare.ReadWrite"/>, so a reader can tail it while the
-/// profilee runs; the flusher skips torn ring slots by sequence number.</remarks>
 internal sealed class ProfilerState
 {
     internal static readonly ProfilerState Instance = new();
@@ -48,10 +42,8 @@ internal sealed class ProfilerState
     private string _logPath = "";
     private string _requestedLogPath = "";
 
-    /// <summary>Attach mode: the log path comes from the attach payload rather than the environment.</summary>
     internal bool Attached { get; private set; }
 
-    /// <summary>Overrides the log destination; must run before <see cref="Start"/>.</summary>
     internal void ConfigureForAttach(string logPath)
     {
         _requestedLogPath = logPath;
@@ -65,7 +57,6 @@ internal sealed class ProfilerState
         _ringPin = GCHandle.Alloc(_ring, GCHandleType.Pinned);
     }
 
-    /// <summary>Profiler info interface, captured during <c>Initialize</c>; never cleared.</summary>
     internal ICorProfilerInfo? Info { get; set; }
 
     internal string LogPath => _logPath;
@@ -103,9 +94,7 @@ internal sealed class ProfilerState
         _shutdown = true;
         Thread? flusher = _flusher;
         if (flusher is not null && flusher != Thread.CurrentThread)
-        {
             flusher.Join(2000);
-        }
 
         Flush();
         _log?.Dispose();
@@ -162,7 +151,6 @@ internal sealed class ProfilerState
 
     internal void RecordResumeStarted() => Record(ProfilerEventKind.ResumeStarted, 0, 0, 0, 0, null);
 
-    /// <summary>End of a pause: <c>Value</c> is the suspend-started → resume-finished duration in ms.</summary>
     internal void RecordResumeFinished()
     {
         long start = Volatile.Read(ref _suspendStartTicks);
@@ -176,7 +164,6 @@ internal sealed class ProfilerState
         Volatile.Write(ref _suspendStartTicks, 0);
         Record(ProfilerEventKind.SuspendAborted, 0, 0, 0, 0, null);
     }
-
 
     internal void RecordJit(FunctionId functionId, long address, long size, string? detail)
     {
@@ -207,22 +194,17 @@ internal sealed class ProfilerState
         Record(ProfilerEventKind.AssemblyLoaded, 0, status.Code, 0, assemblyId.Value, null);
     }
 
-    /// <summary>Resolves <c>module!method</c>. Called from JIT callbacks only.</summary>
     internal string? DescribeFunction(in FunctionInfo function)
     {
         try
         {
             ModuleCacheEntry entry = Lookup(function.ModuleId);
             if (entry.ModuleId != function.ModuleId)
-            {
                 entry = CacheModule(function.ModuleId);
-            }
 
             string? method = ResolveMethodName(function);
             if (entry.Name is null)
-            {
                 return method;
-            }
 
             return method is null ? entry.Name : string.Concat(entry.Name, "!", method);
         }
@@ -233,19 +215,15 @@ internal sealed class ProfilerState
         }
     }
 
-    /// <summary>The profiling API hands out AddRef'd metadata interfaces the caller owns, so the import is released before returning rather than cached across callbacks.</summary>
+    // The profiling API hands out AddRef'd metadata interfaces the caller owns, so the import is released before returning rather than cached across callbacks.
     private string? ResolveMethodName(in FunctionInfo function)
     {
         if (Info is not { } info)
-        {
             return null;
-        }
 
         HResult<IMetaDataImport2> metadata = info.GetModuleMetaDataImport2(function.ModuleId, CorOpenFlags.ofRead);
         if (!metadata.Error.IsOK)
-        {
             return null;
-        }
 
         IMetaDataImport2 import = metadata.Result;
         try
@@ -265,7 +243,6 @@ internal sealed class ProfilerState
         return entry.ModuleId == moduleId ? entry : default;
     }
 
-    /// <summary>Fills the module cache slot for <paramref name="moduleId"/>. Callback thread only.</summary>
     private ModuleCacheEntry CacheModule(ModuleId moduleId)
     {
         var entry = new ModuleCacheEntry { ModuleId = moduleId };
@@ -294,7 +271,6 @@ internal sealed class ProfilerState
 
     private static int Slot(ModuleId moduleId) => (int)((long)moduleId.Value >> 4) & (ModuleCacheSlots - 1);
 
-
     private void OpenLog()
     {
         string path = _requestedLogPath is { Length: > 0 } requested
@@ -306,9 +282,7 @@ internal sealed class ProfilerState
         try
         {
             if (Path.GetDirectoryName(path) is { Length: > 0 } directory)
-            {
                 Directory.CreateDirectory(directory);
-            }
 
             _log = new FileStream(path, new FileStreamOptions
             {
@@ -342,16 +316,12 @@ internal sealed class ProfilerState
     {
         FileStream? log = _log;
         if (log is null)
-        {
             return;
-        }
 
         long head = Volatile.Read(ref _head);
         long from = Volatile.Read(ref _flushed);
         if (head - from > RingCapacity)
-        {
             from = head - RingCapacity;
-        }
 
         try
         {
@@ -360,15 +330,11 @@ internal sealed class ProfilerState
                 int slot = (int)sequence & RingMask;
                 ProfilerEvent e = _ring[slot];
                 if (e.Sequence != sequence + 1)
-                {
                     continue;
-                }
 
                 string? detail = _details[slot];
                 if (Volatile.Read(ref _ring[slot].Sequence) != e.Sequence)
-                {
                     continue;
-                }
 
                 Span<char> line = _lineBuffer;
                 int length = 0;
@@ -384,9 +350,7 @@ internal sealed class ProfilerState
             }
 
             if (head != from)
-            {
                 log.Flush();
-            }
         }
         catch
         {
@@ -417,9 +381,7 @@ internal sealed class ProfilerState
             case ProfilerEventKind.GcFinished:
                 Append(destination, ref length, "durationMs=");
                 if (e.Value.TryFormat(destination[length..], out int digits))
-                {
                     length += digits;
-                }
 
                 break;
             case ProfilerEventKind.SuspendStarted:
@@ -428,23 +390,17 @@ internal sealed class ProfilerState
             case ProfilerEventKind.ResumeFinished:
                 Append(destination, ref length, "durationMs=");
                 if (e.Value.TryFormat(destination[length..], out int pauseDigits))
-                {
                     length += pauseDigits;
-                }
 
                 break;
             case ProfilerEventKind.JitCompilationFinished:
                 Append(destination, ref length, "addr=0x");
                 if (e.Address.TryFormat(destination[length..], out int hex, "x"))
-                {
                     length += hex;
-                }
 
                 Append(destination, ref length, " size=");
                 if (e.Value.TryFormat(destination[length..], out int sizeDigits))
-                {
                     length += sizeDigits;
-                }
 
                 break;
             case ProfilerEventKind.ModuleLoaded:
@@ -457,8 +413,7 @@ internal sealed class ProfilerState
         return length;
     }
 
-    /// <summary>Maps <c>COR_PRF_SUSPEND_REASON</c> to the tag the host splits GC from non-GC pauses on. The
-    /// vocabulary is closed: an undocumented value reads as <c>other</c>, never a bogus tag the host would trust.</summary>
+    // COR_PRF_SUSPEND_REASON tag the host splits GC from non-GC pauses on. Closed vocabulary: an undocumented value reads as "other", never a bogus tag the host would trust.
     private static string SuspendReasonName(long reason) => reason switch
     {
         1 => "gc",
@@ -479,14 +434,10 @@ internal sealed class ProfilerState
         for (int generation = 0; generation < 5; generation++)
         {
             if ((bits & (1 << generation)) == 0)
-            {
                 continue;
-            }
 
             if (!first)
-            {
                 Append(destination, ref length, ",");
-            }
 
             first = false;
             Append(destination, ref length, generation switch
@@ -500,9 +451,7 @@ internal sealed class ProfilerState
         }
 
         if (first)
-        {
             Append(destination, ref length, "none");
-        }
 
         return length;
     }
@@ -510,9 +459,7 @@ internal sealed class ProfilerState
     private static void Append(Span<char> destination, ref int length, string text)
     {
         if (length >= destination.Length)
-        {
             return;
-        }
 
         int copied = Math.Min(text.Length, destination.Length - length);
         text.AsSpan(0, copied).CopyTo(destination[length..]);
@@ -522,9 +469,7 @@ internal sealed class ProfilerState
     private static void Append(Span<char> destination, ref int length, char c)
     {
         if (length < destination.Length)
-        {
             destination[length++] = c;
-        }
     }
 
     private struct ModuleCacheEntry

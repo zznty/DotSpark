@@ -35,7 +35,6 @@ internal sealed class BenchOptions
     public int RetainWindows;
     public double SnapshotEverySeconds;
 
-    /// <summary>Unbounded when only ticks were requested, 30 s otherwise; whichever limit is hit first ends the loop.</summary>
     public double EffectiveDurationMs =>
         DurationSet ? DurationSeconds * 1000.0 : TicksSet ? double.PositiveInfinity : 30_000.0;
 
@@ -49,9 +48,7 @@ internal sealed class BenchOptions
             string Value()
             {
                 if (i + 1 >= args.Length)
-                {
                     throw new ArgumentException($"missing value for {current}");
-                }
 
                 return args[++i];
             }
@@ -120,39 +117,25 @@ internal sealed class BenchOptions
         }
 
         if (options.Tps is < 0 or > 200)
-        {
             throw new ArgumentException("--tps must be 0..200");
-        }
 
         if (options.Entities < 0)
-        {
             throw new ArgumentException("--entities must be >= 0");
-        }
 
         if (options.StallEvery < 0 || options.StallMs < 0)
-        {
             throw new ArgumentException("--stall-every/--stall-ms must be >= 0");
-        }
 
         if (options.GcPressureMb < 0)
-        {
             throw new ArgumentException("--gc-pressure must be >= 0");
-        }
 
         if (options.RetainWindows != 0 && options.RetainWindows < 2)
-        {
             throw new ArgumentException("--retain must be >= 2 windows (the ring holds the newest 60s window plus the preceding ones)");
-        }
 
         if (options.SnapshotEverySeconds < 0)
-        {
             throw new ArgumentException("--snapshot-every must be >= 0 (0 disables periodic snapshots)");
-        }
 
         if (options.SnapshotEverySeconds > 0 && !options.Background && !options.Collect && !options.Live)
-        {
             throw new ArgumentException("--snapshot-every needs a running session (--background, --collect or --live)");
-        }
 
         return options;
     }
@@ -204,22 +187,16 @@ internal static class Program
 
             using var liveToken = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             if (options.Live && session is not null)
-            {
                 await StartLiveAsync(session, liveToken.Token).ConfigureAwait(false);
-            }
 
             var loop = new Thread(server.Run) { Name = "bench-tick", IsBackground = false };
             loop.Start();
 
             var snapshots = 0;
             if (session is not null && options.SnapshotEverySeconds > 0)
-            {
                 snapshots = RunWithSnapshots(loop, session, options);
-            }
             else
-            {
                 loop.Join();
-            }
 
             if (session is not null)
             {
@@ -260,13 +237,9 @@ internal static class Program
         finally
         {
             if (session is not null)
-            {
                 session.Dispose();
-            }
             else
-            {
                 module.Dispose();
-            }
 
             server.Dispose();
         }
@@ -334,15 +307,8 @@ internal static class Program
         Console.WriteLine($"managed methods > 100: {context.ManagedMethods.Count > 100}");
     }
 
-    private readonly record struct RingSnapshot(
-        int Windows,
-        int Nodes,
-        long Samples,
-        int OldestWindow,
-        int NewestWindow,
-        int NewestTicks);
+    private readonly record struct RingSnapshot(int Windows, int Nodes, long Samples, int OldestWindow, int NewestWindow, int NewestTicks);
 
-    /// <summary>Runs the tick loop to completion, exporting a snapshot every <c>--snapshot-every</c> seconds without interrupting collection (the counts must keep growing).</summary>
     private static int RunWithSnapshots(Thread loop, DotSparkSession session, BenchOptions options)
     {
         var sliceMs = (int)Math.Max(100, options.SnapshotEverySeconds * 1000);
@@ -375,19 +341,13 @@ internal static class Program
         foreach (var id in data.TimeWindows)
         {
             if (id < oldest)
-            {
                 oldest = id;
-            }
 
             if (id > newest)
-            {
                 newest = id;
-            }
 
             if (!data.TimeWindowStatistics.ContainsKey(id))
-            {
                 uncovered++;
-            }
         }
 
         var newestTicks = newest == int.MinValue ? 0 : data.TimeWindowStatistics[newest].Ticks;
@@ -397,32 +357,22 @@ internal static class Program
             $"timeWindows={data.TimeWindows.Count} uncoveredStats={uncovered} newestWindow={newest} newestTicks={newestTicks} path={written}");
 
         if (data.TimeWindows.Count == 0)
-        {
             throw new InvalidOperationException($"snapshot {index}: SamplerData carries no time_windows");
-        }
 
         if (uncovered > 0)
-        {
             throw new InvalidOperationException(
                 $"snapshot {index}: {uncovered} time_windows id(s) lack a time_window_statistics entry");
-        }
 
         if (windows <= 0)
-        {
             throw new InvalidOperationException($"snapshot {index}: ring retained no windows");
-        }
 
         if (windows > cap)
-        {
             throw new InvalidOperationException(
                 $"snapshot {index}: retained {windows} windows exceeds the {cap}-window ring cap");
-        }
 
         if (previous.Count > 0 && samples <= previous[^1].Samples)
-        {
             throw new InvalidOperationException(
                 $"snapshot {index}: samples did not increase ({previous[^1].Samples} -> {samples}); snapshotting must not interrupt collection");
-        }
 
         return new RingSnapshot(windows, nodes, samples, oldest, newest, newestTicks);
     }
@@ -442,9 +392,7 @@ internal static class Program
         for (var i = 1; i < series.Count; i++)
         {
             if (series[i].Nodes <= series[i - 1].Nodes)
-            {
                 nodesGrewEveryStep = false;
-            }
         }
 
         var final = series[^1];
@@ -453,15 +401,11 @@ internal static class Program
             $"nodes grew every step: {nodesGrewEveryStep}; final newest window {final.NewestWindow} ticks={final.NewestTicks}");
 
         if (rotated && nodesGrewEveryStep)
-        {
             throw new InvalidOperationException("ring rotated but the node count grew monotonically across every snapshot");
-        }
 
         if (final.NewestTicks <= 0)
-        {
             throw new InvalidOperationException(
                 $"final snapshot's newest window {final.NewestWindow} carries no ticks");
-        }
     }
 
     private static void ReportRing(DotSparkSession session, BenchOptions options, int snapshots)

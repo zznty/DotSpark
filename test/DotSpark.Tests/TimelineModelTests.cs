@@ -8,6 +8,9 @@ namespace DotSpark.Tests;
 [TestClass]
 public class TimelineModelTests
 {
+    private static DateTimeOffset UnixMs(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms);
+    private static TimeSpan Millis(double ms) => TimeSpan.FromMilliseconds(ms);
+
     private static readonly PhaseDefinition Update = new("Update", null, PhaseKind.Instrumented, 0, "#4E9BE6");
     private static readonly PhaseDefinition Physics = new("Physics", "Update", PhaseKind.Instrumented, 1, "#E271D5");
 
@@ -15,17 +18,17 @@ public class TimelineModelTests
     public void TickBandsAreIntersectedWithTheTickWindow()
     {
         var model = NewModel();
-        model.AddBand(800, 830, "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddBand(UnixMs(800), UnixMs(830), "gc_pause", PhaseKind.ProfilerEvent);
 
         // tick period is [end - period, end] = [900, 1000], so this band is outside it
-        model.AddTick(new TickPhaseSample(1, 1_000, 100, [("Update", 60)], []));
+        model.AddTick(new TickPhaseSample(1, UnixMs(1_000), Millis(100), [("Update", Millis(60))], []));
         var built = model.Build()!;
 
         var gc = SeriesIndex(built, "gc_pause");
         Assert.AreEqual(0, built.Values[gc], 0.001, "a band that starts when the tick ends contributes nothing");
 
-        model.AddBand(1_500, 1_560, "gc_pause", PhaseKind.ProfilerEvent);
-        model.AddTick(new TickPhaseSample(2, 1_600, 200, [("Update", 100)], []));
+        model.AddBand(UnixMs(1_500), UnixMs(1_560), "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddTick(new TickPhaseSample(2, UnixMs(1_600), Millis(200), [("Update", Millis(100))], []));
         built = model.Build()!;
         gc = SeriesIndex(built, "gc_pause");
         var ticks = built.FrameMs.Count;
@@ -36,9 +39,9 @@ public class TimelineModelTests
     public void OverlappingBandsFromTwoSourcesCountOnce()
     {
         var model = NewModel();
-        model.AddBand(2_000, 2_040, "gc_pause", PhaseKind.ProfilerEvent);
-        model.AddBand(2_010, 2_045, "gc_pause", PhaseKind.ProfilerEvent);
-        model.AddTick(new TickPhaseSample(1, 2_100, 100, [("Update", 40)], []));
+        model.AddBand(UnixMs(2_000), UnixMs(2_040), "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddBand(UnixMs(2_010), UnixMs(2_045), "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddTick(new TickPhaseSample(1, UnixMs(2_100), Millis(100), [("Update", Millis(40))], []));
         var built = model.Build()!;
 
         var index = SeriesIndex(built, "gc_pause");
@@ -50,7 +53,7 @@ public class TimelineModelTests
     public void BandsRaisedWithTheTickCountTowardsTheResidualAndBecomeASeries()
     {
         var model = NewModel();
-        model.AddTick(new TickPhaseSample(1, 9_000, 50, [("Update", 40)], [("parallel_wait", 9)]));
+        model.AddTick(new TickPhaseSample(1, UnixMs(9_000), Millis(50), [("Update", Millis(40))], [("parallel_wait", Millis(9))]));
 
         var built = model.Build()!;
         var index = SeriesIndex(built, "parallel_wait");
@@ -64,10 +67,10 @@ public class TimelineModelTests
     {
         var model = NewModel();
 
-        model.AddTick(new TickPhaseSample(1, 1_000, 100, [("Update", 100)], []));
+        model.AddTick(new TickPhaseSample(1, UnixMs(1_000), Millis(100), [("Update", Millis(100))], []));
         // tick 2: period 500 - body 100 - pause 60 = 340 ms idle
-        model.AddBand(1_100, 1_160, "gc_pause", PhaseKind.ProfilerEvent);
-        model.AddTick(new TickPhaseSample(2, 1_500, 100, [("Update", 100)], []));
+        model.AddBand(UnixMs(1_100), UnixMs(1_160), "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddTick(new TickPhaseSample(2, UnixMs(1_500), Millis(100), [("Update", Millis(100))], []));
 
         var built = model.Build()!;
         CollectionAssert.AreEqual(new[] { 0.0, 340.0 }, built.IdleMs.Select(v => Math.Round(v, 3)).ToArray());
@@ -80,9 +83,9 @@ public class TimelineModelTests
     {
         var model = NewModel();
         // a process-wide pause overlays the tick, not part of the body partition: counting it in the residual would double count
-        model.AddBand(3_000, 3_010, "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddBand(UnixMs(3_000), UnixMs(3_010), "gc_pause", PhaseKind.ProfilerEvent);
         // nested phase: only the top level counts towards the accounted sum
-        model.AddTick(new TickPhaseSample(1, 3_100, 100, [("Update", 60), ("Update/Physics", 40)], []));
+        model.AddTick(new TickPhaseSample(1, UnixMs(3_100), Millis(100), [("Update", Millis(60)), ("Update/Physics", Millis(40))], []));
         var built = model.Build()!;
 
         Assert.AreEqual(10.0, built.Values[SeriesIndex(built, "gc_pause")], 0.001, "the pause is still reported for the tick");
@@ -95,7 +98,7 @@ public class TimelineModelTests
     public void TicksWithoutInstrumentedPhasesAreNotCountedAsViolations()
     {
         var model = NewModel();
-        model.AddTick(TickPhaseSample.Empty(1, 4_000, 16.6));
+        model.AddTick(TickPhaseSample.Empty(1, UnixMs(4_000), Millis(16.6)));
         var built = model.Build()!;
 
         Assert.AreEqual(1, built.FrameMs.Count, "the tick still contributes a frame-time point");
@@ -104,23 +107,33 @@ public class TimelineModelTests
     }
 
     [TestMethod]
+    public void ChildExceedingItsParentIsAViolation()
+    {
+        var model = NewModel();
+        model.AddTick(new TickPhaseSample(1, UnixMs(1_000), Millis(100), [("Update", Millis(100)), ("Update/Physics", Millis(150))], []));
+
+        Assert.AreEqual(1, model.ViolationCount, "an inclusive child cannot outlast its parent");
+        Assert.AreEqual(0.0, model.WorstResidual.TotalMilliseconds, 0.001, "the top level still sums exactly");
+    }
+
+    [TestMethod]
     public void SmallResidualWithinToleranceIsAccepted()
     {
         var model = NewModel();
-        model.AddTick(new TickPhaseSample(1, 5_000, 100, [("Update", 99.8)], []));
+        model.AddTick(new TickPhaseSample(1, UnixMs(5_000), Millis(100), [("Update", Millis(99.8))], []));
 
         Assert.AreEqual(0, model.ViolationCount, "0.2 ms is inside the 0.5 ms tolerance");
-        Assert.AreEqual(0.2, model.WorstResidualMs, 0.001);
+        Assert.AreEqual(0.2, model.WorstResidual.TotalMilliseconds, 0.001);
     }
 
     [TestMethod]
     public void SeriesLayoutIsAlignedAndPadded()
     {
         var model = NewModel();
-        model.AddTick(new TickPhaseSample(1, 6_000, 20, [("Update", 10)], []));
-        model.AddTick(new TickPhaseSample(2, 6_020, 20, [("Update", 11)], []));
-        model.AddBand(6_020, 6_030, "gc_pause", PhaseKind.ProfilerEvent);
-        model.AddTick(new TickPhaseSample(3, 6_040, 20, [("Update", 12)], []));
+        model.AddTick(new TickPhaseSample(1, UnixMs(6_000), Millis(20), [("Update", Millis(10))], []));
+        model.AddTick(new TickPhaseSample(2, UnixMs(6_020), Millis(20), [("Update", Millis(11))], []));
+        model.AddBand(UnixMs(6_020), UnixMs(6_030), "gc_pause", PhaseKind.ProfilerEvent);
+        model.AddTick(new TickPhaseSample(3, UnixMs(6_040), Millis(20), [("Update", Millis(12))], []));
 
         var built = model.Build()!;
         var series = built.SeriesNames.Count;
@@ -143,7 +156,7 @@ public class TimelineModelTests
         var model = NewModel();
         for (var tick = 0; tick < 10; tick++)
         {
-            model.AddTick(new TickPhaseSample(tick, 7_000 + (tick * 20), 20, [("Update", 10 + tick), ("Update/Physics", 4 + tick)], []));
+            model.AddTick(new TickPhaseSample(tick, UnixMs(7_000 + (tick * 20)), Millis(20), [("Update", Millis(10 + tick)), ("Update/Physics", Millis(4 + tick))], []));
         }
 
         var flow = model.Build()!.Flow;
@@ -164,7 +177,7 @@ public class TimelineModelTests
         var model = new TickTimelineModel(maxTicks: 16);
         for (var tick = 0; tick < 100; tick++)
         {
-            model.AddTick(new TickPhaseSample(tick, 8_000 + (tick * 20), 20, [("Update", 20)], []));
+            model.AddTick(new TickPhaseSample(tick, UnixMs(8_000 + (tick * 20)), Millis(20), [("Update", Millis(20))], []));
         }
 
         Assert.AreEqual(16, model.TickCount);

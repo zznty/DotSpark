@@ -4,8 +4,6 @@ using DotSpark.Game;
 
 namespace DotSpark.Bench;
 
-/// <summary>The bench's game integration module: every value the collector reads is published by the tick
-/// thread and read without locks (single writer, value-typed snapshots).</summary>
 internal sealed class BenchModule : IGameAdapter
 {
     private readonly SourceEntry[] _sources;
@@ -13,7 +11,7 @@ internal sealed class BenchModule : IGameAdapter
     private readonly Dictionary<string, string> _metadata;
     private readonly TickPhaseTimeline _timeline = new();
     private long _tick;
-    private long _lastDurationBits;
+    private long _lastDurationTicks;
     private WorldInfo _world;
     private int _disposed;
 
@@ -56,7 +54,7 @@ internal sealed class BenchModule : IGameAdapter
 
     public long CurrentTick => Interlocked.Read(ref _tick);
 
-    public double LastTickDurationMs => BitConverter.Int64BitsToDouble(Interlocked.Read(ref _lastDurationBits));
+    public TimeSpan LastTickDuration => TimeSpan.FromTicks(Interlocked.Read(ref _lastDurationTicks));
 
     public event Action<TickRecord>? TickCompleted;
 
@@ -72,18 +70,18 @@ internal sealed class BenchModule : IGameAdapter
 
     internal TickPhaseTimeline Timeline => _timeline;
 
-    internal void PublishTick(long tick, double durationMs, long endUnixMs, in TickPhaseSample sample)
+    internal void PublishTick(long tick, TimeSpan duration, DateTimeOffset endTime, in TickPhaseSample sample)
     {
-        if (sample.Tick != tick || sample.EndUnixMs != endUnixMs || !sample.FrameMs.Equals(durationMs))
+        if (sample.Tick != tick || sample.End != endTime || !sample.FrameMs.Equals(duration))
         {
             throw new InvalidOperationException(
-                $"tick {tick}: phase sample (tick {sample.Tick}, end {sample.EndUnixMs}, frame {sample.FrameMs:F3} ms) " +
-                $"does not match its tick record (tick {tick}, end {endUnixMs}, duration {durationMs:F3} ms)");
+                $"tick {tick}: phase sample (tick {sample.Tick}, end {sample.End}, frame {sample.FrameMs}) " +
+                $"does not match its tick record (tick {tick}, end {endTime}, duration {duration})");
         }
 
         Interlocked.Exchange(ref _tick, tick);
-        Interlocked.Exchange(ref _lastDurationBits, BitConverter.DoubleToInt64Bits(durationMs));
-        TickCompleted?.Invoke(new TickRecord(tick, durationMs, endUnixMs));
+        Interlocked.Exchange(ref _lastDurationTicks, duration.Ticks);
+        TickCompleted?.Invoke(new TickRecord(tick, duration, endTime));
         _timeline.Publish(sample);
     }
 
@@ -92,8 +90,6 @@ internal sealed class BenchModule : IGameAdapter
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
-        {
             TickCompleted = null;
-        }
     }
 }

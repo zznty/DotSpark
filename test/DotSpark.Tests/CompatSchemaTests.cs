@@ -13,6 +13,9 @@ namespace DotSpark.Tests;
 [TestClass]
 public class CompatSchemaTests
 {
+    private static DateTimeOffset UnixMs(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms);
+    private static TimeSpan Millis(double ms) => TimeSpan.FromMilliseconds(ms);
+
     [TestMethod]
     public void SharedMessagesKeepIdenticalFieldNumbers()
     {
@@ -152,8 +155,8 @@ public class CompatSchemaTests
                 new PhaseDefinition("Update", null, PhaseKind.Instrumented, 0, "#4E9BE6"),
                 new PhaseDefinition("Physics", "Update", PhaseKind.Instrumented, 1, "#E271D5")
             ]);
-            timelineModel.AddBand(startUnixMs + 5, startUnixMs + 8, "gc_pause", PhaseKind.ProfilerEvent);
-            timelineModel.AddTick(new TickPhaseSample(1, startUnixMs + 20, 20, [("Update", 8), ("Update/Physics", 5)], []));
+            timelineModel.AddBand(UnixMs(startUnixMs + 5), UnixMs(startUnixMs + 8), "gc_pause", PhaseKind.ProfilerEvent);
+            timelineModel.AddTick(new TickPhaseSample(1, UnixMs(startUnixMs + 20), Millis(20), [("Update", Millis(8)), ("Update/Physics", Millis(5))], []));
             timeline = timelineModel.Build();
         }
 

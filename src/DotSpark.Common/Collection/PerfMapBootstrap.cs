@@ -2,27 +2,24 @@ using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotSpark.Collection;
 
-/// <summary>Asks the runtime for perf map data on demand over the diagnostics IPC, so the target needs no
-/// <c>DOTNET_PerfMapEnabled</c>. <c>PerfMapType.All</c> is deliberate: R2R/precompiled methods only reach the
-/// jitdump, so the perfmap alone loses every framework frame.</summary>
+// Asks the runtime for perf map data on demand over the diagnostics IPC, so the target needs
+// no DOTNET_PerfMapEnabled. PerfMapType.All is deliberate: R2R methods only reach the jitdump.
 public static class PerfMapBootstrap
 {
     public static string PathFor(int pid) => $"/tmp/perf-{pid}.map";
 
     public static string JitDumpPathFor(int pid) => $"/tmp/jit-{pid}.dump";
 
-    public static bool TryEnable(int pid, out string error)
+    public static string? TryEnable(int pid)
     {
-        error = string.Empty;
         try
         {
             new DiagnosticsClient(pid).EnablePerfMap(PerfMapType.All);
-            return true;
+            return null;
         }
         catch (Exception ex)
         {
-            error = ex.Message;
-            return false;
+            return ex.Message;
         }
     }
 

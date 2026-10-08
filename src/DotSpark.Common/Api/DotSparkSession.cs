@@ -10,11 +10,11 @@ using Google.Protobuf;
 
 namespace DotSpark;
 
-/// <summary>Owns one profiling run: wires the collectors, feeds the sample model from the adapter's tick stream,
-/// and produces spark artifacts. Everything collected is kept — there is no reduced mode.</summary>
 public sealed class DotSparkSession : IDisposable
 {
     private const string EngineVersion = "dotspark/1.0 (EventPipe sample profiler + CLR events)";
+
+    private static readonly TimeSpan CpuSampleInterval = TimeSpan.FromSeconds(1);
 
     private readonly IGameAdapter _adapter;
     private readonly DotSparkOptions _options;
@@ -24,13 +24,17 @@ public sealed class DotSparkSession : IDisposable
     private readonly GcPoller _gcPoller;
     private readonly TickFilter _tickFilter;
     private readonly ThreadGrouper _grouper;
-    private readonly long _startUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    private readonly long _startTicks = System.Environment.TickCount64;
-    private Timer? _pruneTimer;
+    private readonly DateTimeOffset _startTime = DateTimeOffset.UtcNow;
     private readonly PerfMapResolver _perfMap;
+    private readonly CpuSampleHistory _cpuHistory = new();
+    private Timer? _pruneTimer;
+    private Timer? _cpuTimer;
     private bool _perfMapEnabled;
     private long _tickCount;
-    private double _lastTickMs;
+    private TimeSpan _lastTick;
+    private TimeSpan _snapshotAge;
+    private CpuSample _lastCpuSample;
+    private DateTimeOffset _lastCpuSampleTime;
     private LiveSession? _live;
     private IDotSparkProfilerControl? _sidecar;
     private string _sidecarError = string.Empty;
@@ -38,13 +42,14 @@ public sealed class DotSparkSession : IDisposable
     private string _sidecarMode = "off";
     private SidecarLogTailer? _sidecarLog;
     private IPhaseTimelineSource? _phaseSource;
+    private List<(string Key, string Value)> _sidecarKeys = [];
 
     public DotSparkSession(IGameAdapter adapter, DotSparkOptions options)
     {
         _adapter = adapter;
         _options = options;
         _grouper = new ThreadGrouper((ThreadGroupingKind)(int)options.Grouping);
-        _tickFilter = new TickFilter(options.OnlyTicksOverMs);
+        _tickFilter = new TickFilter(TimeSpan.FromMilliseconds(options.OnlyTicksOverMs));
         Model = new SampleModel(Random.Shared.Next(-30_000, 30_000), options.BackgroundWindows);
 
         var pid = options.Pid != 0 ? options.Pid : System.Environment.ProcessId;
@@ -63,9 +68,7 @@ public sealed class DotSparkSession : IDisposable
         _eventPipe = new EventPipeCollector(_context);
         _gcPoller = new GcPoller(_context);
         if (options.EnableRuntimeCounters && _context.IsSelf)
-        {
             _counters = new RuntimeCounterListener(_context);
-        }
     }
 
     public SparkEnvironment Environment { get; }
@@ -74,7 +77,7 @@ public sealed class DotSparkSession : IDisposable
 
     public CollectionContext Context => _context;
 
-    public long StartUnixMs => _startUnixMs;
+    public DateTimeOffset StartTime => _startTime;
 
     public long TickCount => Interlocked.Read(ref _tickCount);
 
@@ -82,15 +85,21 @@ public sealed class DotSparkSession : IDisposable
 
     public static string DefaultExtension => "sparkprofile";
 
+    public (int Windows, int Nodes, long Samples) Ring => (Model.RetainedWindowCount, Model.NodeCount, _context.SampleCount);
+
+    public bool Background => _options.Background;
+
+    public IDotSparkProfilerControl? Sidecar => _sidecar;
+
+    public LiveSession? Live => _live;
+
     public void Start()
     {
         if (_options.EnablePerfMap && OperatingSystem.IsLinux())
         {
-            _perfMapEnabled = PerfMapBootstrap.TryEnable(_context.Pid, out _);
+            _perfMapEnabled = PerfMapBootstrap.TryEnable(_context.Pid) is null;
             if (_perfMapEnabled)
-            {
                 _perfMap.Refresh();
-            }
         }
 
         StartSidecar();
@@ -105,33 +114,20 @@ public sealed class DotSparkSession : IDisposable
         }
 
         _eventPipe.Start();
-        Model.SetBounds(_startUnixMs, _startUnixMs);
+        var startMs = _startTime.ToUnixTimeMilliseconds();
+        Model.SetBounds(startMs, startMs);
 
-        // ring-buffer hygiene: without a game tick loop nothing rotates the windows and history would grow unbounded
+        // Without a game tick loop nothing rotates the windows and history would grow unbounded.
         var pruneInterval = TimeSpan.FromSeconds(Math.Max(1, _options.PruneIntervalSeconds));
         _pruneTimer = new Timer(_ => Model.PruneAt(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), null, pruneInterval, pruneInterval);
         _cpuTimer = new Timer(_ => SampleCpu(), null, CpuSampleInterval, CpuSampleInterval);
     }
 
-    /// <summary>Rolling-profiler view: retained windows and live node count.</summary>
-    public (int Windows, int Nodes, long Samples) Ring => (Model.RetainedWindowCount, Model.NodeCount, _context.SampleCount);
-
-    public bool Background => _options.Background;
-
-    /// <summary>Exports the retained history without interrupting collection (spark's background profiler keeps
-    /// running after a profile is taken). Returns the written path.</summary>
     public string TakeSnapshot(string? path = null)
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
-        // an export must never exceed the cap: the prune timer may not have run since a window boundary passed
-        Model.PruneAt(now);
-        Model.SetBounds(Model.StartUnixMs == 0 ? _startUnixMs : Model.StartUnixMs, now);
-        _snapshotMarker = now - _startUnixMs;
-        _gcPoller.Poll();
-        _sidecarLog?.Poll();
-        FinalizeWindowStatistics();
-        UpdateEnvironment(now);
+        var now = DateTimeOffset.UtcNow;
+        RefreshForExport(now, ExportStart);
+        _snapshotAge = now - _startTime;
 
         var target = path ?? Path.Combine(
             _options.OutputDirectory,
@@ -141,17 +137,6 @@ public sealed class DotSparkSession : IDisposable
         return target;
     }
 
-    private long _snapshotMarker;
-
-    // host facts: memory is instantaneous, CPU needs two cumulative readings, so each sample is the delta from
-    // the previous one, weighted by the span it covered
-    private static readonly TimeSpan CpuSampleInterval = TimeSpan.FromSeconds(1);
-
-    private CpuSample _lastCpuSample;
-    private long _lastCpuSampleUnixMs;
-    private readonly CpuSampleHistory _cpuHistory = new();
-    private Timer? _cpuTimer;
-
     public SparkEnvironment Stop()
     {
         _pruneTimer?.Dispose();
@@ -159,36 +144,48 @@ public sealed class DotSparkSession : IDisposable
         _cpuTimer?.Dispose();
         _cpuTimer = null;
         if (_phaseSource is not null)
-        {
             _phaseSource.TickPhases -= OnTickPhases;
-        }
 
         _adapter.TickCompleted -= OnTick;
         _eventPipe.Stop();
         _counters?.Dispose();
         _gcPoller.Poll();
 
-        var endUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        Model.PruneAt(endUnixMs);
-        Model.SetBounds(_startUnixMs, endUnixMs);
-        FinalizeWindowStatistics();
-        UpdateEnvironment(endUnixMs);
+        var endTime = DateTimeOffset.UtcNow;
+        RefreshForExport(endTime, _startTime);
 
         _sidecarLog?.Poll();
         _sidecarLog?.Dispose();
         _sidecarLog = null;
 
         if (_perfMapEnabled)
-        {
             PerfMapBootstrap.Disable(_context.Pid);
-        }
 
         return Environment;
     }
 
-    private void UpdateEnvironment(long endUnixMs)
+    // Everything an export reads must reflect the moment of export, not session start:
+    // retained windows, per-window statistics, world/cpu/sidecar facts. Snapshots, stops
+    // and live publishes all go through here; only the artifact writing differs.
+    private DateTimeOffset ExportStart =>
+        Model.StartUnixMs == 0 ? _startTime : DateTimeOffset.FromUnixTimeMilliseconds(Model.StartUnixMs);
+
+    private void RefreshForExport(DateTimeOffset now, DateTimeOffset start)
     {
-        Environment.UptimeSeconds = Math.Max(1, (System.Environment.TickCount64 - _startTicks) / 1000);
+        var nowMs = now.ToUnixTimeMilliseconds();
+
+        // An export must never exceed the cap: the prune timer may not have run since a window boundary passed.
+        Model.PruneAt(nowMs);
+        Model.SetBounds(start.ToUnixTimeMilliseconds(), nowMs);
+        _gcPoller.Poll();
+        _sidecarLog?.Poll();
+        FinalizeWindowStatistics();
+        UpdateEnvironment(now);
+    }
+
+    private void UpdateEnvironment(DateTimeOffset endTime)
+    {
+        Environment.UptimeSeconds = Math.Max(1, (long)(endTime - _startTime).TotalSeconds);
         Environment.HeapUsedBytes = Math.Max(_context.HeapSizeBytes, GC.GetTotalMemory(false));
         Environment.HeapCommittedBytes = _context.GcCommittedBytes;
         Environment.HeapMaxBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
@@ -201,14 +198,12 @@ public sealed class DotSparkSession : IDisposable
         Environment.SwapUsedBytes = memory.SwapUsedBytes;
         Environment.SwapTotalBytes = memory.SwapTotalBytes;
 
-        // span-weighted 1m/15m means; the counter listener's value is the fallback when the profiler has not sampled yet
-        var process1m = _cpuHistory.MeanOver(endUnixMs - 60_000, endUnixMs, system: false);
+        var process1m = _cpuHistory.MeanOver(endTime - TimeSpan.FromMinutes(1), endTime, system: false);
         Environment.CpuProcessLast1m = process1m >= 0 ? process1m : _context.CpuProcessPercent;
-        Environment.CpuProcessLast15m = _cpuHistory.MeanOver(endUnixMs - 900_000, endUnixMs, system: false);
-        Environment.CpuSystemLast1m = _cpuHistory.MeanOver(endUnixMs - 60_000, endUnixMs, system: true);
-        Environment.CpuSystemLast15m = _cpuHistory.MeanOver(endUnixMs - 900_000, endUnixMs, system: true);
+        Environment.CpuProcessLast15m = _cpuHistory.MeanOver(endTime - TimeSpan.FromMinutes(15), endTime, system: false);
+        Environment.CpuSystemLast1m = _cpuHistory.MeanOver(endTime - TimeSpan.FromMinutes(1), endTime, system: true);
+        Environment.CpuSystemLast15m = _cpuHistory.MeanOver(endTime - TimeSpan.FromMinutes(15), endTime, system: true);
 
-        // rolling 1m/5m/15m values the viewer's TPS/MSPT widgets read, from the windows' pooled tick durations
         Environment.TpsLast1M = WindowRollups.Tps(Model, 1);
         Environment.TpsLast5M = WindowRollups.Tps(Model, 5);
         Environment.TpsLast15M = WindowRollups.Tps(Model, 15);
@@ -222,31 +217,24 @@ public sealed class DotSparkSession : IDisposable
         Environment.World = _adapter.PollWorldInfo() ?? Environment.World;
         Environment.PlayerCount = _adapter.PlayerCount;
 
-        // sidecar state must be folded in before the metadata dictionary is materialised
         CaptureSidecar();
-        Environment.ExtraMetadata = BuildExtraMetadata(endUnixMs);
+        Environment.ExtraMetadata = BuildExtraMetadata(endTime);
     }
 
-    public IDotSparkProfilerControl? Sidecar => _sidecar;
-
-    /// <summary>Sidecar bring-up: reuse an already-loaded profiler, else attach the bundled NativeAOT library through
-    /// the CLR attach API. Both paths are best effort; the outcome lands in <c>dotspark.sidecar.*</c>.</summary>
     private void StartSidecar()
     {
         if (!_options.EnableProfilerSidecar)
-        {
             return;
-        }
 
         var library = SidecarAttach.Locate(_options.SidecarLibraryPath);
         if (library is null)
         {
-            _sidecarError = "sidecar library not found; publish src/DotSpark.Profiler or set SidecarLibraryPath/DOTSPARK_PROFILER";
+            _sidecarError = "sidecar library not found";
             return;
         }
 
-        // A successful load only proves the module is present; "active" means the profiler is initialized in this process.
-        if (TryControl(library, out var control) && control is not null)
+        // A successful load only proves the module is present; "active" needs the profiler initialized here.
+        if (TryControl() is { } control)
         {
             _sidecar = control;
             _sidecarLogPath = control.GetLogPath();
@@ -255,9 +243,8 @@ public sealed class DotSparkSession : IDisposable
             return;
         }
 
-        // the path travels to another process, so it must be absolute (a relative path would resolve against the target's cwd)
-        // A process carries the profiler once: attaching to a target that already loaded it is rejected, and
-        // re-attaching to ourselves is pointless (the probe above already proves it is not active here).
+        // A process carries the profiler once; re-attaching to ourselves is pointless (the probe above
+        // already proves it is not active here). The path travels to another process, so it must be absolute.
         if (_context.Pid != System.Environment.ProcessId && SidecarAttach.IsLoaded(_context.Pid))
         {
             _sidecarError = $"sidecar already loaded in target {_context.Pid}; a profiler attaches once per process (set SidecarLogPath to reuse its log)";
@@ -269,14 +256,17 @@ public sealed class DotSparkSession : IDisposable
             ? configured
             : Path.Combine(_options.OutputDirectory, $"dotspark-sidecar-{_context.Pid}.log"));
 
-        if (!SidecarAttach.TryAttach(
+        try
+        {
+            SidecarAttach.Attach(
                 _context.Pid,
                 library,
                 logPath,
-                out var error,
-                TimeSpan.FromSeconds(Math.Max(1, _options.SidecarAttachTimeoutSeconds))))
+                TimeSpan.FromSeconds(Math.Max(1, _options.SidecarAttachTimeoutSeconds)));
+        }
+        catch (Exception ex)
         {
-            _sidecarError = error;
+            _sidecarError = ex.Message;
             return;
         }
 
@@ -284,7 +274,7 @@ public sealed class DotSparkSession : IDisposable
         _sidecarMode = "attached";
         StartSidecarTailer();
 
-        if (_context.Pid == System.Environment.ProcessId && TryControl(library, out var attached) && attached is not null)
+        if (_context.Pid == System.Environment.ProcessId && TryControl() is { } attached)
         {
             _sidecar = attached;
             _sidecarLogPath = attached.GetLogPath() is { Length: > 0 } live ? live : logPath;
@@ -300,31 +290,31 @@ public sealed class DotSparkSession : IDisposable
 
     private void OnTickPhases(TickPhaseSample sample) => _context.Timeline.AddTick(sample);
 
-    private static bool TryControl(string library, out IDotSparkProfilerControl? control)
+    private static IDotSparkProfilerControl? TryControl()
     {
-        control = null;
-        if (!ProfilerControlHost.TryConnect(library, out var candidate, out _) || candidate is null)
+        IDotSparkProfilerControl candidate;
+        try
         {
-            return false;
+            candidate = ProfilerControlHost.Connect();
+        }
+        catch (Exception)
+        {
+            return null;
         }
 
         try
         {
             if (candidate.GetLogPath().Length == 0 && candidate.GetEventCount() == 0)
-            {
-                return false;
-            }
+                return null;
         }
         catch (Exception)
         {
-            return false;
+            return null;
         }
 
-        control = candidate;
-        return true;
+        return candidate;
     }
 
-    /// <summary>Folds sidecar counters into the metadata and backfills GC reasons the event stream could not provide.</summary>
     private void CaptureSidecar()
     {
         if (_sidecar is null && _sidecarMode is not ("attached" or "already-loaded"))
@@ -335,7 +325,6 @@ public sealed class DotSparkSession : IDisposable
             return;
         }
 
-        // an attached sidecar is observable only through its log; on a reused attachment the caller supplies the path
         var logPath = _sidecar?.GetLogPath() is { Length: > 0 } inProcessLog
             ? inProcessLog
             : _sidecarLogPath.Length != 0
@@ -363,9 +352,7 @@ public sealed class DotSparkSession : IDisposable
                 {
                     var parts = line.Split('\t');
                     if (parts.Length < 3 || !parts[1].Equals("gc-started", StringComparison.Ordinal))
-                    {
                         continue;
-                    }
 
                     var detail = parts[2].Trim();
                     var space = detail.IndexOf(' ');
@@ -381,9 +368,7 @@ public sealed class DotSparkSession : IDisposable
             for (int i = 0, r = 0; i < _context.GcRecords.Count && r < reasons.Count; i++)
             {
                 if (_context.GcRecords[i].Reason.Length != 0)
-                {
                     continue;
-                }
 
                 _context.GcRecords[i] = _context.GcRecords[i] with { Reason = reasons[r++] };
             }
@@ -392,9 +377,7 @@ public sealed class DotSparkSession : IDisposable
         _sidecarKeys = keys;
     }
 
-    private List<(string Key, string Value)> _sidecarKeys = [];
-
-    private Dictionary<string, string> BuildExtraMetadata(long endUnixMs)
+    private Dictionary<string, string> BuildExtraMetadata(DateTimeOffset endTime)
     {
         var extra = new Dictionary<string, string>(_adapter.ExtraMetadata)
         {
@@ -407,18 +390,14 @@ public sealed class DotSparkSession : IDisposable
             ["dotspark.gcCollections"] = _context.GcRecords.Count.ToString(),
             ["dotspark.totalPauseMs"] = _context.TotalPauseMs.ToString(),
             ["dotspark.perfmap"] = _perfMapEnabled ? "on-demand" : "off",
-            ["dotspark.durationMs"] = (endUnixMs - _startUnixMs).ToString()
+            ["dotspark.durationMs"] = ((long)(endTime - _startTime).TotalMilliseconds).ToString()
         };
 
         if (_eventPipe.LastError.Length != 0)
-        {
             extra["dotspark.error"] = _eventPipe.LastError;
-        }
 
-        if (_snapshotMarker > 0)
-        {
-            extra["dotspark.snapshotAgeMs"] = _snapshotMarker.ToString();
-        }
+        if (_snapshotAge > TimeSpan.Zero)
+            extra["dotspark.snapshotAgeMs"] = ((long)_snapshotAge.TotalMilliseconds).ToString();
 
         if (_context.GcRecords.Count > 0)
         {
@@ -427,32 +406,26 @@ public sealed class DotSparkSession : IDisposable
         }
 
         foreach (var (key, value) in _sidecarKeys)
-        {
             extra[key] = value;
-        }
 
         extra["dotspark.managedMethods"] = _context.ManagedMethods.Count.ToString();
 
         if (_context.Timeline.HasData)
         {
             extra["dotspark.timeline.ticks"] = _context.Timeline.TickCount.ToString();
-            extra["dotspark.timeline.worstResidualMs"] = _context.Timeline.WorstResidualMs.ToString("F3");
+            extra["dotspark.timeline.worstResidualMs"] = _context.Timeline.WorstResidual.TotalMilliseconds.ToString("F3");
             extra["dotspark.timeline.violations"] = _context.Timeline.ViolationCount.ToString();
-            extra["dotspark.timeline.toleranceMs"] = _context.Timeline.ToleranceMs.ToString("F3");
+            extra["dotspark.timeline.toleranceMs"] = _context.Timeline.Tolerance.TotalMilliseconds.ToString("F3");
         }
 
         if (_phaseSource is not null)
         {
             foreach (var (method, outcome) in _phaseSource.InstrumentationProvenance)
-            {
                 extra[$"dotspark.instrument.{method}"] = outcome;
-            }
         }
 
         if (_sidecarLog is not null)
-        {
             extra["dotspark.sidecar.suspendBands"] = _sidecarLog.SuspendBands.ToString();
-        }
 
         return extra;
     }
@@ -460,41 +433,37 @@ public sealed class DotSparkSession : IDisposable
     private void OnTick(TickRecord tick)
     {
         Interlocked.Increment(ref _tickCount);
-        _lastTickMs = tick.DurationMs;
+        _lastTick = tick.Duration;
         _tickFilter.OnTick(tick);
 
-        if (!_tickFilter.Enabled || _tickFilter.Accept(tick.EndUnixMs))
+        if (!_tickFilter.Enabled || _tickFilter.Accept(tick.EndTime))
         {
-            var window = Model.WindowOf(tick.EndUnixMs);
+            var window = Model.WindowOf(tick.EndTime.ToUnixTimeMilliseconds());
             var stats = Model.GetOrAddWindowStatistics(window);
             stats.Ticks++;
-            stats.TickDurations.Add(tick.DurationMs);
-            if (tick.DurationMs > stats.MsptMax)
-            {
-                stats.MsptMax = tick.DurationMs;
-            }
+            stats.TickDurations.Add(tick.Duration.TotalMilliseconds);
+            if (tick.Duration.TotalMilliseconds > stats.MsptMax)
+                stats.MsptMax = tick.Duration.TotalMilliseconds;
 
-            // tps is a wall-clock rate over the observed span, never derived from the tick body's duration
-            var tickStart = tick.EndUnixMs - (long)Math.Max(0, tick.DurationMs);
+            // Tps is a wall-clock rate over the observed span, never derived from the tick body's duration.
+            var tickStart = (tick.EndTime - tick.Duration).ToUnixTimeMilliseconds();
             stats.ObservedStartUnixMs = stats.ObservedStartUnixMs == 0 ? tickStart : Math.Min(stats.ObservedStartUnixMs, tickStart);
-            stats.ObservedEndUnixMs = Math.Max(stats.ObservedEndUnixMs, tick.EndUnixMs);
+            stats.ObservedEndUnixMs = Math.Max(stats.ObservedEndUnixMs, tick.EndTime.ToUnixTimeMilliseconds());
         }
 
-        var newestWindow = Model.WindowOf(tick.EndUnixMs);
+        var newestWindow = Model.WindowOf(tick.EndTime.ToUnixTimeMilliseconds());
         Model.Prune(newestWindow);
     }
 
-    /// <summary>Samples target and machine CPU. Both fractions are relative to the machine's total CPU time in the same
-    /// span, as the viewer reads them (a process saturating one of sixteen cores reports 1/16); own timer, so a host without a tick loop still reports.</summary>
     private void SampleCpu()
     {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var now = DateTimeOffset.UtcNow;
         var sample = HostProbe.ReadCpu(_context.Pid);
-        if (_lastCpuSampleUnixMs != 0)
+        if (_lastCpuSampleTime != default)
         {
-            var span = now - _lastCpuSampleUnixMs;
+            var span = now - _lastCpuSampleTime;
             var totalDelta = sample.TotalMs - _lastCpuSample.TotalMs;
-            if (span > 0 && totalDelta > 0)
+            if (span > TimeSpan.Zero && totalDelta > 0)
             {
                 var process = (sample.ProcessMs - _lastCpuSample.ProcessMs) / (double)totalDelta;
                 var idleDelta = sample.IdleMs - _lastCpuSample.IdleMs;
@@ -507,19 +476,16 @@ public sealed class DotSparkSession : IDisposable
         }
 
         _lastCpuSample = sample;
-        _lastCpuSampleUnixMs = now;
+        _lastCpuSampleTime = now;
     }
 
     private void FinalizeWindowStatistics()
     {
-        // the exporters' windows must exist before per-window values are attached, even for a collection that never ticks
         foreach (var retained in Model.SnapshotWindows(out _))
-        {
             Model.GetOrAddWindowStatistics(retained);
-        }
 
         var world = _adapter.PollWorldInfo() ?? Environment.World;
-        var averageTick = _adapter.LastTickDurationMs > 0 ? _adapter.LastTickDurationMs : _lastTickMs;
+        var averageTick = _adapter.LastTickDuration > TimeSpan.Zero ? _adapter.LastTickDuration : _lastTick;
         foreach (var (window, stats) in Model.WindowStatistics)
         {
             if (stats.TickDurations.Count > 0)
@@ -535,22 +501,25 @@ public sealed class DotSparkSession : IDisposable
                     stats.EndUnixMs = stats.ObservedEndUnixMs;
                 }
 
-                // one tick's worth of work is not yet reflected in the span, so count it
                 var effectiveSpan = stats.DurationMs + stats.MsptMedian;
                 stats.Tps = effectiveSpan > 0 ? stats.Ticks * 1000.0 / effectiveSpan : 0;
             }
-            else if (averageTick > 0)
+            else if (averageTick > TimeSpan.Zero)
             {
-                stats.MsptMedian = averageTick;
-                stats.MsptMax = Math.Max(stats.MsptMax, averageTick);
+                stats.MsptMedian = averageTick.TotalMilliseconds;
+                stats.MsptMax = Math.Max(stats.MsptMax, averageTick.TotalMilliseconds);
             }
 
-            // window CPU comes from samples inside the window so metric series and widgets agree; no sample stays -1 (0 on the wire)
-            var windowProcess = _cpuHistory.MeanOver(stats.StartUnixMs, stats.EndUnixMs, system: false);
+            // Window CPU comes from samples inside the window so metric series and widgets agree.
+            var windowProcess = _cpuHistory.MeanOver(
+                DateTimeOffset.FromUnixTimeMilliseconds(stats.StartUnixMs),
+                DateTimeOffset.FromUnixTimeMilliseconds(stats.EndUnixMs), system: false);
             if (windowProcess >= 0)
             {
                 stats.CpuProcess = windowProcess;
-                stats.CpuSystem = _cpuHistory.MeanOver(stats.StartUnixMs, stats.EndUnixMs, system: true);
+                stats.CpuSystem = _cpuHistory.MeanOver(
+                    DateTimeOffset.FromUnixTimeMilliseconds(stats.StartUnixMs),
+                    DateTimeOffset.FromUnixTimeMilliseconds(stats.EndUnixMs), system: true);
             }
             if (world is { } counts)
             {
@@ -601,22 +570,17 @@ public sealed class DotSparkSession : IDisposable
         return target;
     }
 
-    public LiveSession? Live => _live;
-
     public async Task<LiveSession> StartLiveAsync(CancellationToken token = default)
     {
         if (_live is not null)
-        {
             return _live;
-        }
 
         var keys = TrustedKeyStore.Open(Path.Combine(_options.OutputDirectory, "dotspark-trust.json"));
         _live = await LiveSession.StartAsync(_options, keys, token).ConfigureAwait(false);
+        RefreshForExport(DateTimeOffset.UtcNow, ExportStart);
         var url = await _live.PublishSamplerAsync(BuildSampler(_live.BuildChannelInfo()), token).ConfigureAwait(false);
         if (_live.ViewerUrl.Length == 0)
-        {
             _live.ViewerUrl = url;
-        }
 
         return _live;
     }
@@ -624,12 +588,15 @@ public sealed class DotSparkSession : IDisposable
     public async Task PublishLiveAsync(CancellationToken token = default)
     {
         if (_live is null)
-        {
             return;
-        }
 
-        await _live.PublishSamplerAsync(BuildSampler(_live.BuildChannelInfo()), token).ConfigureAwait(false);
-        await _live.PublishStatisticsAsync(SparkMetadataBuilders.BuildPlatformStatistics(Environment), SparkMetadataBuilders.BuildSystem(Environment), token).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        RefreshForExport(now, ExportStart);
+        var sampler = _live.IsSamplerUploadDue(now) ? BuildSampler(_live.BuildChannelInfo()) : null;
+        var platformStatistics = SparkMetadataBuilders.BuildPlatformStatistics(Environment);
+        var systemStatistics = SparkMetadataBuilders.BuildSystem(Environment);
+
+        await _live.PublishAsync(sampler, platformStatistics, systemStatistics, token).ConfigureAwait(false);
     }
 
     public void Dispose()

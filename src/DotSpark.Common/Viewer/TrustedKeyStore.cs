@@ -5,14 +5,11 @@ using System.Text.Json.Serialization;
 
 namespace DotSpark.Viewer;
 
-public sealed partial class TrustedKeyStore
+public sealed partial class TrustedKeyStore(string path)
 {
     private readonly object _lock = new();
     private readonly List<string> _trusted = [];
     private readonly Dictionary<string, string> _pending = [];
-    private readonly string _path;
-
-    private TrustedKeyStore(string path) => _path = path;
 
     public RSA LocalKey { get; private set; } = null!;
 
@@ -27,9 +24,7 @@ public sealed partial class TrustedKeyStore
                 store.LocalKey = SparkCrypto.ImportPrivateKey(Convert.FromBase64String(document.PrivateKey));
                 store._trusted.AddRange(document.Trusted);
                 foreach (var (clientId, key) in document.Pending)
-                {
                     store._pending[clientId] = key;
-                }
 
                 return store;
             }
@@ -46,18 +41,14 @@ public sealed partial class TrustedKeyStore
     {
         var encoded = Convert.ToBase64String(SparkCrypto.ExportPublicKey(key));
         lock (_lock)
-        {
             return _trusted.Contains(encoded);
-        }
     }
 
     public void AddPending(string clientId, RSA key)
     {
         var encoded = Convert.ToBase64String(SparkCrypto.ExportPublicKey(key));
         lock (_lock)
-        {
             _pending[clientId] = encoded;
-        }
 
         Save();
     }
@@ -67,14 +58,10 @@ public sealed partial class TrustedKeyStore
         lock (_lock)
         {
             if (!_pending.Remove(clientId, out var encoded))
-            {
                 return false;
-            }
 
             if (!_trusted.Contains(encoded))
-            {
                 _trusted.Add(encoded);
-            }
         }
 
         Save();
@@ -86,9 +73,7 @@ public sealed partial class TrustedKeyStore
         get
         {
             lock (_lock)
-            {
                 return [.. _pending.Keys];
-            }
         }
     }
 
@@ -105,13 +90,11 @@ public sealed partial class TrustedKeyStore
             };
         }
 
-        var directory = Path.GetDirectoryName(Path.GetFullPath(_path));
+        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
         if (!string.IsNullOrEmpty(directory))
-        {
             Directory.CreateDirectory(directory);
-        }
 
-        File.WriteAllText(_path, JsonSerializer.Serialize(document, TrustedKeyStoreJsonContext.Default.TrustedKeyDocument));
+        File.WriteAllText(path, JsonSerializer.Serialize(document, TrustedKeyStoreJsonContext.Default.TrustedKeyDocument));
     }
 
     public sealed class TrustedKeyDocument

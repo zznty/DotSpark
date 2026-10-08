@@ -57,7 +57,6 @@ public sealed class ThreadSamples
 public sealed class WindowStatisticsSnapshot
 {
     public int Ticks;
-    /// <summary>CPU fraction 0..1 of the whole machine, or -1 when the window has no sample (must not be exported as 0%).</summary>
     public double CpuProcess = -1;
 
     public double CpuSystem = -1;
@@ -73,15 +72,12 @@ public sealed class WindowStatisticsSnapshot
     public int DurationMs = SampleModel.WindowSizeMs;
     public List<double> TickDurations = [];
 
-    /// <summary>Observed tick span (wall clock), used for derived rates; StartUnixMs/EndUnixMs may be nominal.</summary>
     public long ObservedStartUnixMs;
 
     public long ObservedEndUnixMs;
 }
 
-/// <summary>Accumulates stack samples into the spark node model. Window ids are <c>(unixMs + jitter) / 60000</c> (what the viewer
-/// expects for <c>time_windows</c>); <c>times</c> arrays are dense, indexed by <c>windowId - BaseWindow</c>, and <see cref="Prune"/>
-/// shifts them so the base stays the oldest retained window. Stacks arrive leaf-first from the CLR, the tree is built root-first.</summary>
+// Window ids are (unixMs + jitter) / 60000, what the viewer expects for time_windows.
 public sealed class SampleModel
 {
     public const int WindowSizeMs = 60_000;
@@ -100,7 +96,6 @@ public sealed class SampleModel
 
     public int WindowJitterMs { get; }
 
-    /// <summary>Number of 60 s windows retained by the ring.</summary>
     public int HistoryWindows { get; }
 
     public int RetainedWindowCount
@@ -124,9 +119,7 @@ public sealed class SampleModel
                 foreach (var thread in Threads.Values)
                 {
                     foreach (var root in thread.Roots.Values)
-                    {
                         total += CountNodes(root);
-                    }
                 }
 
                 return total;
@@ -162,9 +155,7 @@ public sealed class SampleModel
     public void AddSample(string threadGroup, ReadOnlySpan<Frame> stack, long unixMs, long micros)
     {
         if (stack.Length == 0)
-        {
             return;
-        }
 
         var window = WindowOf(unixMs);
         lock (_lock)
@@ -199,9 +190,7 @@ public sealed class SampleModel
                 node.Times[index] += micros;
 
                 if (i == 0)
-                {
                     break;
-                }
 
                 // only interior frames own a child map: a leaf must stay allocation-free or the ring can never
                 // evict it (an empty map reads as "has children")
@@ -251,17 +240,13 @@ public sealed class SampleModel
         lock (_lock)
         {
             if (_baseWindow < 0)
-            {
                 return;
-            }
 
             // exact N-window ring: newest window plus HistoryWindows - 1 preceding
             var cutoff = newestWindow - HistoryWindows + 1;
             var shift = cutoff - _baseWindow;
             if (shift <= 0)
-            {
                 return;
-            }
 
             if (shift >= _capacity)
             {
@@ -279,32 +264,23 @@ public sealed class SampleModel
                 Shift(ref thread.Times, shift);
                 EvictNodes(thread.Roots, shift);
                 if (thread.Roots.Count == 0)
-                {
                     (deadThreads ??= []).Add(group);
-                }
             }
 
             if (deadThreads is not null)
-            {
                 foreach (var group in deadThreads)
-                {
                     Threads.Remove(group);
-                }
-            }
 
             _windowIds.RemoveRange(0, shift);
             foreach (var key in WindowStatistics.Keys.Where(k => k < cutoff).ToArray())
-            {
                 WindowStatistics.Remove(key);
-            }
 
             _baseWindow = cutoff;
             _capacity -= shift;
         }
     }
 
-    /// <summary>Shifts a level of the tree and drops nodes no retained window has time in. Inclusive times mean an
-    /// empty parent implies empty children, so eviction is bottom-up.</summary>
+    // Inclusive times mean an empty parent implies empty children, so eviction is bottom-up.
     private static void EvictNodes(Dictionary<Frame, SampleNode> level, int shift)
     {
         List<Frame>? dead = null;
@@ -312,46 +288,32 @@ public sealed class SampleModel
         {
             Shift(ref node.Times, shift);
             if (node.Children is { Count: 0 })
-            {
                 node.Children = null;
-            }
 
             if (node.Children is { Count: > 0 } children)
             {
                 EvictNodes(children, shift);
                 if (children.Count == 0)
-                {
                     node.Children = null;
-                }
             }
 
             if (node.Children is null && IsEmpty(node.Times))
-            {
                 (dead ??= []).Add(frame);
-            }
         }
 
         if (dead is not null)
-        {
             foreach (var frame in dead)
-            {
                 level.Remove(frame);
-            }
-        }
     }
 
     private static int CountNodes(SampleNode node)
     {
         var total = 1;
         if (node.Children is null)
-        {
             return total;
-        }
 
         foreach (var child in node.Children.Values)
-        {
             total += CountNodes(child);
-        }
 
         return total;
     }
@@ -361,9 +323,7 @@ public sealed class SampleModel
         foreach (var time in times)
         {
             if (time != 0)
-            {
                 return false;
-            }
         }
 
         return true;
@@ -373,9 +333,7 @@ public sealed class SampleModel
     {
         var length = array.Length - shift;
         if (length > 0)
-        {
             Array.Copy(array, shift, array, 0, length);
-        }
 
         Array.Clear(array, Math.Max(0, length), array.Length - Math.Max(0, length));
     }
@@ -383,9 +341,7 @@ public sealed class SampleModel
     private int EnsureWindow(int window)
     {
         if (_baseWindow < 0)
-        {
             _baseWindow = window;
-        }
 
         var index = window - _baseWindow;
         if (index >= _capacity)
@@ -400,9 +356,7 @@ public sealed class SampleModel
             {
                 // out-of-order window (clock skew): register every id in between
                 for (var w = previous; w <= index; w++)
-                {
                     _windowIds.Add(_baseWindow + w);
-                }
             }
         }
 
@@ -412,8 +366,6 @@ public sealed class SampleModel
     private void Grow(ref long[] array)
     {
         if (array.Length < _capacity)
-        {
             Array.Resize(ref array, Math.Max(_capacity, array.Length * 2));
-        }
     }
 }

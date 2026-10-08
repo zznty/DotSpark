@@ -1,7 +1,6 @@
 namespace DotSpark.Sampling;
 
-/// <summary>Spark's metric-series wire shape: <c>start_timestamp_ms</c> plus delta-encoded timestamps and values,
-/// one hour of retention.</summary>
+// Spark metric-series wire shape: start_timestamp_ms plus delta-encoded timestamps and values.
 public sealed class MetricSeriesStore
 {
     public const int RetentionMs = 3_600_000;
@@ -59,18 +58,8 @@ public sealed class MetricSeriesStore
         lock (_lock)
         {
             if (_timestamps.Count == 0)
-            {
                 return (0, [], []);
-            }
-
-            var start = _timestamps[0];
-            var deltas = new uint[_timestamps.Count];
-            for (var i = 1; i < _timestamps.Count; i++)
-            {
-                deltas[i] = (uint)Math.Clamp(_timestamps[i] - _timestamps[i - 1], 0, uint.MaxValue);
-            }
-
-            return (start, deltas, [.. _values]);
+            return (_timestamps[0], Deltas(), [.. _values]);
         }
     }
 
@@ -79,19 +68,17 @@ public sealed class MetricSeriesStore
         lock (_lock)
         {
             if (_timestamps.Count == 0)
-            {
                 return (0, [], []);
-            }
-
-            var start = _timestamps[0];
-            var deltas = new uint[_timestamps.Count];
-            for (var i = 1; i < _timestamps.Count; i++)
-            {
-                deltas[i] = (uint)Math.Clamp(_timestamps[i] - _timestamps[i - 1], 0, uint.MaxValue);
-            }
-
-            return (start, deltas, [.. _averages]);
+            return (_timestamps[0], Deltas(), [.. _averages]);
         }
+    }
+
+    private uint[] Deltas()
+    {
+        var deltas = new uint[_timestamps.Count];
+        for (var i = 1; i < _timestamps.Count; i++)
+            deltas[i] = (uint)Math.Clamp(_timestamps[i] - _timestamps[i - 1], 0, uint.MaxValue);
+        return deltas;
     }
 
     private void Trim(long now)
@@ -100,14 +87,9 @@ public sealed class MetricSeriesStore
         {
             _timestamps.RemoveAt(0);
             if (_values.Count > 0)
-            {
                 _values.RemoveAt(0);
-            }
-
             if (_averages.Count > 0)
-            {
                 _averages.RemoveAt(0);
-            }
         }
     }
 }
@@ -117,9 +99,7 @@ public readonly record struct RollingAverage(double Mean, double Max, double Min
     public static RollingAverage FromValues(ReadOnlySpan<double> values)
     {
         if (values.Length == 0)
-        {
             return default;
-        }
 
         var sorted = values.ToArray();
         Array.Sort(sorted);
@@ -130,14 +110,9 @@ public readonly record struct RollingAverage(double Mean, double Max, double Min
         {
             sum += value;
             if (value > max)
-            {
                 max = value;
-            }
-
             if (value < min)
-            {
                 min = value;
-            }
         }
 
         return new RollingAverage(sum / values.Length, max, min, Percentile(sorted, 0.5), Percentile(sorted, 0.95));
@@ -146,9 +121,7 @@ public readonly record struct RollingAverage(double Mean, double Max, double Min
     public static double Percentile(double[] sorted, double percentile)
     {
         if (sorted.Length == 0)
-        {
             return 0;
-        }
 
         var rank = (int)Math.Ceiling(percentile * (sorted.Length - 1));
         return sorted[Math.Clamp(rank, 0, sorted.Length - 1)];

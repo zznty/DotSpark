@@ -2,8 +2,8 @@ using System.Globalization;
 
 namespace DotSpark.Collection;
 
-/// <summary>Maps native thread ids to names: .NET's ThreadCreated event carries no name and the sample profiler
-/// identifies threads by native tid, so on Linux names come from <c>/proc/{pid}/task/{tid}/comm</c>.</summary>
+// .NET's ThreadCreated event carries no name and the sample profiler identifies threads by native
+// tid, so on Linux names come from /proc/{pid}/task/{tid}/comm.
 public sealed class ThreadNameMap : IDisposable
 {
     private readonly int _pid;
@@ -16,41 +16,30 @@ public sealed class ThreadNameMap : IDisposable
         _pid = pid;
         Refresh();
         if (_linux)
-        {
             _timer = new Timer(_ => Refresh(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
-        }
     }
 
     public void Refresh()
     {
         if (!_linux)
-        {
             return;
-        }
 
         var taskDirectory = $"/proc/{_pid}/task";
         if (!Directory.Exists(taskDirectory))
-        {
             return;
-        }
 
         lock (_names)
         {
             foreach (var directory in Directory.EnumerateDirectories(taskDirectory))
             {
-                var name = Path.GetFileName(directory);
-                if (!int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out var tid))
-                {
+                if (!int.TryParse(Path.GetFileName(directory), NumberStyles.None, CultureInfo.InvariantCulture, out var tid))
                     continue;
-                }
 
                 var commPath = $"{directory}/comm";
                 try
                 {
                     if (File.Exists(commPath))
-                    {
                         _names[tid] = File.ReadAllText(commPath).Trim();
-                    }
                 }
                 catch (IOException)
                 {

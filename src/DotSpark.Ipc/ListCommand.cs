@@ -4,18 +4,16 @@ using Microsoft.Diagnostics.NETCore.Client;
 
 namespace DotSpark.Ipc;
 
-/// <summary>Lists the .NET processes that publish a diagnostics endpoint (no ptrace needed). The client reads
-/// <c>/proc/&lt;pid&gt;/environ</c> for every candidate pid and does not tolerate a process exiting in that
-/// window, which aborts the enumeration; the list is therefore retried (entries are yielded incrementally) and
-/// a residual failure degrades to a warning.</summary>
+// Lists the .NET processes that publish a diagnostics endpoint (no ptrace needed). The client reads
+// /proc/<pid>/environ for every candidate pid and does not tolerate a process exiting in that window,
+// which aborts the enumeration; the list is therefore retried (entries are yielded incrementally) and
+// a residual failure degrades to a warning.
 internal static class ListCommand
 {
     public static int Run(string[] args)
     {
         if (args.Length != 0)
-        {
             throw new UsageException($"list takes no options (got '{args[0]}')");
-        }
 
         var pids = new SortedSet<int>();
         string? degradation = null;
@@ -42,30 +40,22 @@ internal static class ListCommand
         }
 
         foreach (var pid in pids)
-        {
             Console.WriteLine($"{pid}  {ProcessName(pid)}");
-        }
 
         if (pids.Count == 0)
-        {
             Console.WriteLine("no published .NET processes");
-        }
 
         if (degradation is not null)
-        {
             Console.Error.WriteLine($"warning: {degradation}");
-        }
 
         return Program.ExitOk;
     }
 
     private static IEnumerable<int> ScanSockets()
     {
-        var roots = new List<string> { Path.GetTempPath() };
+        List<string> roots = [Path.GetTempPath()];
         if (!roots.Contains("/tmp"))
-        {
             roots.Add("/tmp");
-        }
 
         foreach (var root in roots)
         {
@@ -83,14 +73,10 @@ internal static class ListCommand
             {
                 var parts = Path.GetFileName(file).Split('-');
                 if (parts.Length < 5 || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var pid))
-                {
                     continue;
-                }
 
                 if (ProcessIsAlive(pid))
-                {
                     yield return pid;
-                }
             }
         }
     }

@@ -1,7 +1,5 @@
 namespace DotSpark.Bench;
 
-/// <summary>Pool work the server injects into the loop: allocation bursts that land on pool threads (so the
-/// thread grouper sees them) plus two long-running workers doing periodic CPU work for the whole run.</summary>
 internal static class Jobs
 {
     public static Task[] StartWorkers(CancellationToken token, int count)
@@ -20,8 +18,6 @@ internal static class Jobs
         return workers;
     }
 
-    /// <summary>The returned tasks are joined by the tick thread; that join gap is the timeline's
-    /// <c>parallel_wait</c> band and must not be folded into <see cref="BurstWaitAll"/>.</summary>
     public static Task[] StartBurst(int taskCount, int iterationsPerTask)
     {
         var tasks = new Task[taskCount];
@@ -49,8 +45,6 @@ internal static class Jobs
         return sum;
     }
 
-    /// <summary>One round runs every offline world-maintenance pass; the simulated world size varies per
-    /// round, so each pass' traversal depth (and subtree shape) varies with it.</summary>
     private static void WorkerLoop(CancellationToken token, int id)
     {
         var scratch = new double[4096];
@@ -74,13 +68,9 @@ internal static class Jobs
             var churn = new int[64];
             churn[round & 63] = (int)acc;
             if ((round & 3) == 0)
-            {
                 Thread.Sleep(2);
-            }
             else
-            {
                 Thread.Sleep(8);
-            }
 
             round++;
         }

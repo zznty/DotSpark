@@ -4,8 +4,8 @@ using Google.Protobuf;
 
 namespace DotSpark.Viewer;
 
-/// <summary>bytebin client (lucko/bytebin): POSTs the gzipped protobuf with <c>Content-Encoding: gzip</c>, key from the
-/// <c>Location</c> header; the viewer GETs <c>{bytebinUrl}/{key}</c> and parses the bytes directly, so the stored payload must stay what spark stores.</summary>
+// bytebin (lucko/bytebin): POSTs the gzipped protobuf with Content-Encoding: gzip, key from the
+// Location header; the viewer GETs {bytebinUrl}/{key} and parses the bytes directly.
 public sealed class BytebinClient : IDisposable
 {
     private readonly HttpClient _http;
@@ -35,17 +35,13 @@ public sealed class BytebinClient : IDisposable
         request.Content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
         request.Content.Headers.ContentEncoding.Add("gzip");
         if (userAgentExtra is not null)
-        {
             request.Headers.UserAgent.ParseAdd(userAgentExtra);
-        }
 
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         var key = response.Headers.Location?.ToString();
         if (string.IsNullOrEmpty(key))
-        {
             throw new InvalidOperationException("bytebin did not return a Location header");
-        }
 
         return key;
     }

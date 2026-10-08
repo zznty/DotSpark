@@ -1,14 +1,11 @@
 namespace DotSpark.Collection;
 
-/// <summary>Polls <see cref="GC.GetGCMemoryInfo"/> for heap shape and per-collection pause data the runtime's
-/// counters do not expose; the GC-record source when the CLR event provider is unavailable (NativeAOT).</summary>
 public sealed class GcPoller : IDisposable
 {
     private readonly CollectionContext _context;
     private readonly Timer _timer;
     private long _lastIndex;
-    private long _lastPauseMs;
-    private int[] _lastCounts = new int[3];
+    private readonly int[] _lastCounts = new int[3];
 
     public GcPoller(CollectionContext context, int intervalMs = 1000)
     {
@@ -29,22 +26,16 @@ public sealed class GcPoller : IDisposable
 
             var generations = info.GenerationInfo;
             for (var i = 0; i < generations.Length && i < 5; i++)
-            {
                 _context.GenerationSizes[i] = generations[i].SizeAfterBytes;
-            }
 
             if (info.Index != _lastIndex && info.Index > 0)
             {
                 _lastIndex = info.Index;
                 var pauseMs = 0.0;
                 foreach (var duration in info.PauseDurations)
-                {
                     pauseMs += duration.TotalMilliseconds;
-                }
-
                 _context.GcRecords.Add(new GcRecord(info.Generation, string.Empty, 0, pauseMs, true));
                 _context.TotalPauseMs += (long)pauseMs;
-                _lastPauseMs += (long)pauseMs;
             }
 
             for (var generation = 0; generation < 3; generation++)
@@ -57,7 +48,6 @@ public sealed class GcPoller : IDisposable
                 }
             }
 
-            _ = _lastPauseMs;
             _context.LastTimeInGcPercent = info.PauseTimePercentage;
         }
         catch (Exception)
